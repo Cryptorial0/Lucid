@@ -1,6 +1,6 @@
 # VI Launcher
 
-One PySide6 launcher for every Linux build of the Xbox Series compatibility
+One Rust + egui launcher for every Linux build of the Xbox Series compatibility
 layer in use here: LARP, LARP-AMD, VODKA, and any fork added later. Settings,
 options, update sources and preserved files live in the build registry, so a
 new build is a JSON entry, not a code change.
@@ -12,21 +12,27 @@ backup taken before each launch.
 
 ```
 ~/Documents/GitHub/VI-Launcher/
-  vi_launcher.py            GUI and all non-build-specific logic
-  builds.default.json       build registry (shipped)
-  discord-rpc.py            zero-dependency Discord Rich Presence
+  Cargo.toml, Cargo.lock      crate definition and pinned dependencies
+  src/
+    main.rs                   event loop, process supervision, actions
+    model.rs                  registry, settings, env and command resolution
+    saves.rs                  shared-save snapshots, prune, restore, migrate
+    updater.rs                GitHub release check and install
+    drpc.rs                   native Discord Rich Presence IPC
+    util.rs                   dialogs, timestamps, sizes, shell helpers
+    ui.rs                     egui window, splash, dialogs
+  builds.default.json         build registry (embedded via include_str!)
   splash.png, launcher-bg.jpg, icon.png
-  install.sh                settings seed, icon and menu entry
-  tests/test_vi_launcher.py offline unit tests
+  install.sh                  cargo build, binary and menu entry install
 
 ~/.config/vi-launcher/
-  settings.json             game path, saves path, per-build settings and options
-  builds.json               optional registry overrides and extra builds
+  settings.json               game path, saves path, per-build settings and options
+  builds.json                 optional registry overrides and extra builds
 
 ~/.local/share/vi-launcher/
-  saves/                    the shared LARP_LINUX_DATA for every build
-  backups/                  timestamps included in the file name
-  logs/<build>.log          LARP_LINUX_LOG per build
+  saves/                      the shared LARP_LINUX_DATA for every build
+  backups/                    timestamps included in the file name
+  logs/<build>.log            LARP_LINUX_LOG per build
 ```
 
 Build folders stay where they are (`~/Downloads/Compressed/Larp`,
@@ -40,8 +46,9 @@ cd ~/Documents/GitHub/VI-Launcher
 ./install.sh
 ```
 
-That seeds `~/.config/vi-launcher/settings.json` from
-`~/.config/larp/linux.env` when it exists, installs the icon and writes
+That builds the release binary, installs it to `~/.local/bin/vi-launcher`,
+seeds `~/.config/vi-launcher/settings.json` from `~/.config/larp/linux.env`
+when it exists, installs the icon and writes
 `~/.local/share/applications/vi-launcher.desktop`. It also removes the old
 `larp.desktop`, `larp-amd.desktop` and `vodka.desktop` entries that pointed at
 the per-build launchers.
@@ -49,7 +56,15 @@ the per-build launchers.
 Run the tests with:
 
 ```bash
-python3 tests/test_vi_launcher.py
+cargo test
+```
+
+## CLI
+
+```bash
+vi-launcher --print-env larp     # resolved command and environment, then exit
+vi-launcher --launch             # start the current build after the window opens
+vi-launcher --help
 ```
 
 ## How a build is launched
@@ -61,7 +76,7 @@ For the selected build the launcher:
    build's prefix, `LARP_LINUX_LOG` to `~/.local/share/vi-launcher/logs/<id>.log`
    and then the registry's fixed env and the GUI options;
 3. backs up the shared saves;
-4. runs `linux/run.sh <game> -- <args>` and streams the output;
+4. runs `linux/run.sh <game> -- <args>` and streams stdout and stderr;
 5. closes the splash when the first present appears, or on exit.
 
 Anything build-specific (Proton runner selection, CLI flags, env options) is
@@ -71,7 +86,8 @@ environment variables.
 
 ## The registry
 
-`builds.default.json` ships with the three builds. Fields per build:
+`builds.default.json` ships with the three builds and is embedded in the
+binary. Fields per build:
 
 | field | meaning |
 | --- | --- |
@@ -145,8 +161,10 @@ is installed. The installed tag is stored in settings, so a second check says
 
 - Only one instance runs at a time (`launcher.lock`), and Stop sends SIGTERM to
   the whole Proton process group.
-- Discord Rich Presence uses `discord-rpc.py` with the client id inside that
-  file. It starts with the toggle and stops when the launcher closes.
+- Discord Rich Presence talks to the Discord IPC socket directly (no Python
+  helper). It starts with the toggle and stops when the launcher closes.
 - The launcher does not ship game files, layer binaries or SDK DLLs. Install
   the Microsoft shader compiler from the build's own `setup.sh
   --install-compiler` button when the build supports it.
+- The GUI needs `curl`, `kdialog` or `zenity`, and `xdg-open` on PATH for
+  updates, pickers and folder buttons.

@@ -1,0 +1,569 @@
+//! Build registry and the small amount of logic that every fork shares.
+//!
+//! Everything build-specific is data: an entry in `builds.default.json` plus
+//! optional overrides in `~/.config/vi-launcher/builds.json`. This module only
+//! knows the conventions of the Linux wrappers (`run.sh`, `LARP_*` variables,
+//! Proton or Wine) and turns a build entry plus the user's choices into an
+//! environment and a command line.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub fn home_dir() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home),
+        None => PathBuf::from("/"),
+    }
+}
+
+pub fn config_home() -> PathBuf {
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => home_dir().join(".config"),
+    }
+}
+
+pub fn data_home() -> PathBuf {
+    match std::env::var_os("XDG_DATA_HOME") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => home_dir().join(".local").join("share"),
+    }
+}
+
+/// Expand `~`, `$VAR`, `${VAR}` the way the Python launcher did.
+pub fn expand(input: &str) -> PathBuf {
+    let mut text = input.trim().to_string();
+    if text == "~" {
+        text = home_dir().to_string_lossy().into_owned();
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        text = home_dir().join(rest).to_string_lossy().into_owned();
+    }
+    PathBuf::from(expand_vars(&text))
+}
+
+fn expand_vars(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 < chars.len() {
+            if chars[i + 1] == '{' {
+                if let Some(end) = chars[i + 2..].iter().position(|c| *c == '}') {
+                    let name: String = chars[i + 2..i + 2 + end].iter().collect();
+                    if let Ok(value) = std::env::var(&name) {
+                        out.push_str(&value);
+                    }
+                    i += 2 + end + 1;
+                    continue;
+                }
+            } else if chars[i + 1].is_ascii_alphanumeric() || chars[i + 1] == '_' {
+                let mut end = i + 1;
+                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                {
+                    end += 1;
+                }
+                let name: String = chars[i + 1..end].iter().collect();
+                if let Ok(value) = std::env::var(&name) {
+                    out.push_str(&value);
+                }
+                i = end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn deep_merge(base: &mut Value, overlay: &Value) {
+    match (base, overlay) {
+        (Value::Object(base_map), Value::Object(overlay_map)) => {
+            for (key, value) in overlay_map {
+                match base_map.get_mut(key) {
+                    Some(existing) => deep_merge(existing, value),
+                    None => {
+                        base_map.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (base, overlay) => *base = overlay.clone(),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Build {
+    pub id: String,
+    pub name: String,
+    pub order: i64,
+    pub path: String,
+    pub linux_dir: String,
+    pub exe_hint: String,
+    pub prefix_default: String,
+    pub env: BTreeMap<String, String>,
+    pub options: Vec<BuildOption>,
+    pub runner_env: Option<String>,
+    pub runners: Vec<String>,
+    pub update: UpdateSpec,
+    pub version: VersionSpec,
+}
+
+impl Default for Build {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            order: 100,
+            path: String::new(),
+            linux_dir: "linux".to_string(),
+            exe_hint: String::new(),
+            prefix_default: String::new(),
+            env: BTreeMap::new(),
+            options: Vec::new(),
+            runner_env: None,
+            runners: Vec::new(),
+            update: UpdateSpec::default(),
+            version: VersionSpec::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildOption {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub values: Vec<String>,
+    pub default: Value,
+    pub on: String,
+    pub off: String,
+}
+
+impl Default for BuildOption {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            label: String::new(),
+            kind: "env-text".to_string(),
+            values: Vec::new(),
+            default: Value::Null,
+            on: String::new(),
+            off: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSpec {
+    pub repo: String,
+    pub asset_glob: String,
+    pub preserve: Vec<String>,
+    pub clear_cache: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VersionSpec {
+    pub file: String,
+    pub regex: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildValues {
+    /// Optional per-machine path override for a build.
+    pub path: String,
+    pub prefix: String,
+    pub proton: String,
+    pub runner: String,
+    pub options: BTreeMap<String, Value>,
+    pub extra_args: String,
+    pub extra_env: String,
+    /// Tag installed by the launcher's updater.
+    pub installed_tag: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub game_path: String,
+    pub saves_dir: String,
+    pub backup_keep: usize,
+    pub backup_before_launch: bool,
+    pub current_build: String,
+    pub migrated: bool,
+    pub hide_legacy_builds: Vec<String>,
+    pub builds: BTreeMap<String, BuildValues>,
+    pub drpc: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            game_path: String::new(),
+            saves_dir: data_home()
+                .join("vi-launcher")
+                .join("saves")
+                .to_string_lossy()
+                .into_owned(),
+            backup_keep: 15,
+            backup_before_launch: true,
+            current_build: String::new(),
+            migrated: false,
+            hide_legacy_builds: Vec::new(),
+            builds: BTreeMap::new(),
+            drpc: false,
+        }
+    }
+}
+
+pub struct RegistryLoad {
+    pub builds: Vec<Build>,
+    pub warnings: Vec<String>,
+}
+
+/// Load the compiled-in registry, merge the user's overlay, and deserialize.
+pub fn load_registry(default_json: &str, overlay_path: &Path) -> RegistryLoad {
+    let mut warnings = Vec::new();
+    let mut root: Value = match serde_json::from_str(default_json) {
+        Ok(value) => value,
+        Err(err) => {
+            warnings.push(format!("default registry is invalid: {err}"));
+            Value::Object(Default::default())
+        }
+    };
+    if !root.get("builds").map(|v| v.is_object()).unwrap_or(false) {
+        root["builds"] = Value::Object(Default::default());
+    }
+
+    if overlay_path.is_file() {
+        match std::fs::read_to_string(overlay_path) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(overlay) => {
+                    if let Some(overlay_builds) = overlay.get("builds").and_then(|v| v.as_object())
+                    {
+                        if let Some(builds) = root.get_mut("builds").and_then(|v| v.as_object_mut())
+                        {
+                            for (id, entry) in overlay_builds {
+                                match builds.get_mut(id) {
+                                    Some(existing) => deep_merge(existing, entry),
+                                    None => {
+                                        builds.insert(id.clone(), entry.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => warnings.push(format!("{}: {err}", overlay_path.display())),
+            },
+            Err(err) => warnings.push(format!("{}: {err}", overlay_path.display())),
+        }
+    }
+
+    let mut builds = Vec::new();
+    if let Some(map) = root.get("builds").and_then(|v| v.as_object()) {
+        for (id, entry) in map {
+            if !entry.is_object() {
+                warnings.push(format!("build {id}: entry is not an object"));
+                continue;
+            }
+            let mut entry = entry.clone();
+            entry["id"] = Value::String(id.clone());
+            match serde_json::from_value::<Build>(entry) {
+                Ok(mut build) => {
+                    if build.name.trim().is_empty() {
+                        build.name = id.clone();
+                    }
+                    builds.push(build);
+                }
+                Err(err) => warnings.push(format!("build {id}: {err}")),
+            }
+        }
+    }
+    builds.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    RegistryLoad { builds, warnings }
+}
+
+/// A copy of a registry entry, used as the template when adding a build.
+pub fn entry_template(default_json: &str, id: &str) -> Option<Value> {
+    let root: Value = serde_json::from_str(default_json).ok()?;
+    root.get("builds")?.get(id).cloned()
+}
+
+pub fn build_path(build: &Build, values: &BuildValues) -> PathBuf {
+    let chosen = if values.path.trim().is_empty() {
+        build.path.trim()
+    } else {
+        values.path.trim()
+    };
+    expand(chosen)
+}
+
+pub fn build_linux_dir(build: &Build, values: &BuildValues) -> PathBuf {
+    build_path(build, values).join(&build.linux_dir)
+}
+
+pub fn build_version(build: &Build, values: &BuildValues) -> String {
+    let installed = values.installed_tag.trim();
+    if !installed.is_empty() {
+        return installed.to_string();
+    }
+    let spec = &build.version;
+    if spec.file.trim().is_empty() {
+        return String::new();
+    }
+    let path = build_path(build, values).join(spec.file.trim());
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return String::new(),
+    };
+    if !spec.regex.trim().is_empty() {
+        if let Ok(regex) = regex::Regex::new(&spec.regex) {
+            if let Some(found) = regex.find(&text) {
+                return found.as_str().to_string();
+            }
+        }
+    }
+    text.lines().next().unwrap_or("").trim().to_string()
+}
+
+pub fn option_value(build: &Build, values: &BuildValues, option: &BuildOption) -> Value {
+    let _ = build;
+    match values.options.get(&option.key) {
+        Some(value) => value.clone(),
+        None => {
+            if option.default.is_null() {
+                Value::String(String::new())
+            } else {
+                option.default.clone()
+            }
+        }
+    }
+}
+
+pub fn value_as_string(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+pub fn value_as_bool(value: &Value) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_i64().map(|n| n != 0).unwrap_or(true),
+        Value::String(text) => {
+            let text = text.trim();
+            !text.is_empty() && text != "0" && !text.eq_ignore_ascii_case("false")
+        }
+        Value::Null => false,
+        _ => true,
+    }
+}
+
+fn expand_if_path(value: &str) -> String {
+    if value.starts_with('~') || value.starts_with('$') || value.starts_with('/') {
+        expand(value).to_string_lossy().into_owned()
+    } else {
+        value.to_string()
+    }
+}
+
+/// The environment the wrapper needs, independent of the caller's shell.
+pub fn build_environment(
+    build: &Build,
+    values: &BuildValues,
+    game_path: &str,
+    prefix: &str,
+    proton: &str,
+    saves_dir: &Path,
+    log_path: &Path,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+
+    for (key, value) in &build.env {
+        env.insert(key.clone(), expand_if_path(value));
+    }
+
+    for option in &build.options {
+        let value = option_value(build, values, option);
+        let (key, text) = match option.kind.as_str() {
+            "env-check" => {
+                let chosen = if value_as_bool(&value) {
+                    &option.on
+                } else {
+                    &option.off
+                };
+                (option.key.clone(), chosen.clone())
+            }
+            "env-combo" | "env-text" | "env-dir" => {
+                let mut text = value_as_string(&value).trim().to_string();
+                if option.kind == "env-dir" && !text.is_empty() {
+                    text = expand(&text).to_string_lossy().into_owned();
+                }
+                (option.key.clone(), text)
+            }
+            _ => continue,
+        };
+        // Insert even when empty, then drop empty values at the end. That lets
+        // an explicit default clear a fixed value from the registry.
+        env.insert(key, text);
+    }
+
+    env.insert(
+        "LARP_LINUX_DATA".to_string(),
+        saves_dir.to_string_lossy().into_owned(),
+    );
+    env.insert("LARP_GAME_EXE".to_string(), game_path.to_string());
+    env.insert(
+        "LARP_LINUX_LOG".to_string(),
+        log_path.to_string_lossy().into_owned(),
+    );
+    if !prefix.trim().is_empty() {
+        env.insert(
+            "WINEPREFIX".to_string(),
+            expand(prefix).to_string_lossy().into_owned(),
+        );
+    }
+    if !proton.trim().is_empty() {
+        env.insert(
+            "PROTONPATH".to_string(),
+            expand(proton).to_string_lossy().into_owned(),
+        );
+    }
+    if let Some(runner_env) = build.runner_env.as_deref() {
+        if !runner_env.trim().is_empty() && !build.runners.is_empty() {
+            let runner = if values.runner.trim().is_empty() {
+                build.runners[0].clone()
+            } else {
+                values.runner.clone()
+            };
+            env.insert(runner_env.to_string(), runner);
+        }
+    }
+
+    for (key, value) in parse_env_text(&values.extra_env) {
+        env.insert(key, value);
+    }
+
+    env.retain(|_, value| !value.is_empty());
+    env
+}
+
+pub fn build_command(
+    build: &Build,
+    values: &BuildValues,
+    game_path: &str,
+    extra_args: &str,
+) -> Vec<String> {
+    let run_sh = build_linux_dir(build, values).join("run.sh");
+    let mut cmd = vec![
+        run_sh.to_string_lossy().into_owned(),
+        game_path.to_string(),
+        "--".to_string(),
+    ];
+    for option in &build.options {
+        if option.kind != "arg-combo" {
+            continue;
+        }
+        let value = value_as_string(&option_value(build, values, option))
+            .trim()
+            .to_string();
+        if !value.is_empty() {
+            cmd.push(option.key.clone());
+            cmd.push(value);
+        }
+    }
+    cmd.extend(split_args(extra_args));
+    cmd
+}
+
+/// Small shell-like splitter for the free-form "extra args" field.
+pub fn split_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                } else {
+                    current.push(c);
+                }
+                has_token = true;
+            }
+            None => {
+                if c.is_whitespace() {
+                    if has_token {
+                        args.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    has_token = true;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                    has_token = true;
+                } else {
+                    current.push(c);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
+pub fn parse_env_text(text: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut value = value.trim().to_string();
+        if value.len() >= 2 {
+            let first = value.chars().next().unwrap_or(' ');
+            let last = value.chars().last().unwrap_or(' ');
+            if first == last && (first == '"' || first == '\'') {
+                value = value[1..value.len() - 1].to_string();
+            }
+        }
+        env.insert(key.to_string(), value);
+    }
+    env
+}

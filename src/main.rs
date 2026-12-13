@@ -1,0 +1,1419 @@
+//! VI Launcher: one launcher for LARP, LARP-AMD, VODKA and future forks.
+//!
+//! Builds are data. The compiled-in registry plus
+//! `~/.config/vi-launcher/builds.json` describe install paths, options, update
+//! sources and preserved files, so adding a build is a JSON entry.
+//!
+//! Save files live in one shared directory. Every build gets `LARP_LINUX_DATA`
+//! pointing at it, so switching builds never copies saves around.
+
+mod drpc;
+mod model;
+mod saves;
+mod ui;
+mod updater;
+mod util;
+
+use model::{Build, Settings};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use eframe::egui;
+use ui::{Action, Alert, BuildMeta, UiState};
+
+const APP_NAME: &str = "VI Launcher";
+const DEFAULT_REGISTRY: &str = include_str!("../builds.default.json");
+const FIRST_FRAME_MARKER: &str = "swap chain: presenting to a window";
+const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
+const DRPC_CLIENT_ID: &str = "1445160676522856458";
+
+pub enum Event {
+    Log(String),
+    FirstFrame,
+    RunFinished(Option<i32>),
+    SavesInfo(saves::SavesInfo),
+    UpdateChecked(Result<CheckOutcome, String>),
+    UpdateApplied {
+        build_id: String,
+        result: Result<String, String>,
+    },
+    BackupDone(Result<Option<PathBuf>, String>),
+    RestoreDone(Result<Option<PathBuf>, String>),
+    DrpcActive(bool),
+}
+
+pub enum CheckOutcome {
+    UpToDate(String),
+    Available(updater::UpdateInfo),
+}
+
+pub struct Core {
+    pub builds: Vec<Build>,
+    pub settings: Settings,
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub backups_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub warnings: Vec<String>,
+}
+
+impl Default for Core {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Core {
+    pub fn new() -> Self {
+        let config_dir = model::config_home().join("vi-launcher");
+        let data_dir = model::data_home().join("vi-launcher");
+        let legacy = vec![
+            model::data_home().join("larp").join("data"),
+            model::data_home().join("vodka").join("data"),
+        ];
+        Self::open(config_dir, data_dir, legacy, true)
+    }
+
+    pub fn open(
+        config_dir: PathBuf,
+        data_dir: PathBuf,
+        legacy_dirs: Vec<PathBuf>,
+        seed_legacy: bool,
+    ) -> Self {
+        let backups_dir = data_dir.join("backups");
+        let log_dir = data_dir.join("logs");
+        let default_saves = data_dir.join("saves");
+        let mut warnings = Vec::new();
+        for directory in [
+            &config_dir,
+            &data_dir,
+            &backups_dir,
+            &log_dir,
+            &default_saves,
+        ] {
+            if let Err(err) = fs::create_dir_all(directory) {
+                warnings.push(format!("{}: {err}", directory.display()));
+            }
+        }
+
+        let settings_path = config_dir.join("settings.json");
+        let mut fresh_settings = false;
+        let mut settings = match fs::read_to_string(&settings_path) {
+            Ok(text) => match serde_json::from_str::<Settings>(&text) {
+                Ok(settings) => settings,
+                Err(err) => {
+                    warnings.push(format!(
+                        "{}: {err}; using defaults",
+                        settings_path.display()
+                    ));
+                    fresh_settings = true;
+                    Settings::default()
+                }
+            },
+            Err(_) if seed_legacy => {
+                fresh_settings = true;
+                seed_from_legacy()
+            }
+            Err(_) => {
+                fresh_settings = true;
+                Settings::default()
+            }
+        };
+        if fresh_settings || settings.saves_dir.trim().is_empty() {
+            settings.saves_dir = default_saves.to_string_lossy().into_owned();
+        }
+
+        let saves_dir = model::expand(&settings.saves_dir);
+        let _ = fs::create_dir_all(&saves_dir);
+        if !settings.migrated {
+            let imported = saves::migrate(&saves_dir, &legacy_dirs);
+            if !imported.is_empty() {
+                warnings.push(format!(
+                    "[saves] Imported existing saves from {}",
+                    imported.join(", ")
+                ));
+            }
+            settings.migrated = true;
+        }
+
+        let registry = model::load_registry(DEFAULT_REGISTRY, &config_dir.join("builds.json"));
+        warnings.extend(registry.warnings);
+        let mut core = Self {
+            builds: registry.builds,
+            settings,
+            config_dir,
+            data_dir,
+            backups_dir,
+            log_dir,
+            warnings,
+        };
+        if core.settings.current_build.is_empty()
+            || !core
+                .builds
+                .iter()
+                .any(|build| build.id == core.settings.current_build)
+        {
+            core.settings.current_build = core
+                .builds
+                .first()
+                .map(|build| build.id.clone())
+                .unwrap_or_default();
+        }
+        if let Err(err) = core.save_settings() {
+            core.warnings.push(err);
+        }
+        core
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.config_dir.join("settings.json")
+    }
+
+    pub fn overlay_path(&self) -> PathBuf {
+        self.config_dir.join("builds.json")
+    }
+
+    pub fn saves_dir(&self) -> PathBuf {
+        model::expand(&self.settings.saves_dir)
+    }
+
+    pub fn save_settings(&self) -> Result<(), String> {
+        let value = serde_json::to_value(&self.settings)
+            .map_err(|err| format!("serialize settings: {err}"))?;
+        util::write_json_atomic(&self.settings_path(), &value)
+    }
+
+    pub fn active_build(&self) -> Option<&Build> {
+        if let Some(build) = self
+            .builds
+            .iter()
+            .find(|build| build.id == self.settings.current_build)
+        {
+            return Some(build);
+        }
+        self.builds.first()
+    }
+
+    pub fn values(&self, build_id: &str) -> model::BuildValues {
+        self.settings
+            .builds
+            .get(build_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn command(&self, build: &Build) -> Vec<String> {
+        let values = self.values(&build.id);
+        model::build_command(build, &values, &self.settings.game_path, &values.extra_args)
+    }
+
+    pub fn environment(&self, build: &Build) -> BTreeMap<String, String> {
+        let values = self.values(&build.id);
+        let prefix = if values.prefix.trim().is_empty() {
+            build.prefix_default.clone()
+        } else {
+            values.prefix.clone()
+        };
+        model::build_environment(
+            build,
+            &values,
+            &self.settings.game_path,
+            &prefix,
+            &values.proton,
+            &self.saves_dir(),
+            &self.log_dir.join(format!("{}.log", build.id)),
+        )
+    }
+
+    pub fn reload_registry(&mut self) -> Vec<String> {
+        let registry = model::load_registry(DEFAULT_REGISTRY, &self.overlay_path());
+        self.builds = registry.builds;
+        if self.builds.is_empty() {
+            self.settings.current_build.clear();
+        } else if !self
+            .builds
+            .iter()
+            .any(|build| build.id == self.settings.current_build)
+        {
+            self.settings.current_build = self.builds[0].id.clone();
+        }
+        registry.warnings
+    }
+}
+
+fn seed_from_legacy() -> Settings {
+    let mut settings = Settings::default();
+    let legacy = model::config_home().join("larp").join("linux.env");
+    let Ok(text) = fs::read_to_string(legacy) else {
+        return settings;
+    };
+    let env = model::parse_env_text(&text);
+    if let Some(value) = env.get("LARP_GAME_EXE") {
+        if !value.trim().is_empty() {
+            settings.game_path = value.clone();
+        }
+    }
+    let mut values = model::BuildValues::default();
+    if let Some(value) = env.get("PROTONPATH") {
+        values.proton = value.clone();
+    }
+    let mut options = BTreeMap::new();
+    for key in [
+        "LARP_FRAME_RATE",
+        "LARP_LINUX_GPU",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+    ] {
+        if let Some(value) = env.get(key) {
+            if !value.trim().is_empty() {
+                options.insert(key.to_string(), Value::String(value.clone()));
+            }
+        }
+    }
+    if env
+        .get("LARP_DISPLAY_MODE")
+        .map(|value| value == "borderless")
+        .unwrap_or(false)
+    {
+        options.insert("LARP_DISPLAY_MODE".to_string(), Value::Bool(true));
+    }
+    if env
+        .get("LARP_WINE_NO_SPARSE")
+        .map(|value| value == "0")
+        .unwrap_or(false)
+    {
+        options.insert("LARP_WINE_NO_SPARSE".to_string(), Value::Bool(true));
+    }
+    if env
+        .get("LARP_STALL_S")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+    {
+        options.insert("LARP_STALL_S".to_string(), Value::Bool(true));
+    }
+    if env
+        .get("MANGOHUD")
+        .map(|value| value == "1")
+        .unwrap_or(false)
+    {
+        options.insert("MANGOHUD".to_string(), Value::Bool(true));
+    }
+    if let Some(value) = env.get("MANGOHUD_CONFIG") {
+        values.extra_env = format!("MANGOHUD_CONFIG={value}");
+    }
+    if !options.is_empty() {
+        values.options = options;
+    }
+    settings.builds.insert("larp".to_string(), values);
+    settings
+}
+
+struct App {
+    core: Core,
+    ui: UiState,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    ctx: egui::Context,
+    _lock: File,
+}
+
+impl App {
+    fn new(
+        core: Core,
+        creation: &eframe::CreationContext<'_>,
+        lock: File,
+        auto_launch: bool,
+    ) -> Self {
+        let ctx = creation.egui_ctx.clone();
+        apply_style(&ctx);
+        let (tx, rx) = mpsc::channel();
+        let mut ui = UiState::new(&ctx);
+        for warning in &core.warnings {
+            ui.push_log(warning);
+        }
+        let mut app = Self {
+            core,
+            ui,
+            tx,
+            rx,
+            ctx,
+            _lock: lock,
+        };
+        app.refresh_meta();
+        app.request_saves_info();
+        app.ui.pending_launch = auto_launch;
+        if app.core.settings.drpc {
+            app.start_drpc();
+        }
+        let names: Vec<String> = app
+            .core
+            .builds
+            .iter()
+            .map(|build| {
+                format!(
+                    "{} {}",
+                    build.name,
+                    model::build_version(build, &app.core.values(&build.id))
+                )
+            })
+            .collect();
+        app.ui
+            .push_log(format!("[launcher] Builds: {}", names.join(", ")));
+        app
+    }
+
+    fn refresh_meta(&mut self) {
+        let Some(build) = self.core.active_build().cloned() else {
+            self.ui.meta = None;
+            return;
+        };
+        let values = self.core.values(&build.id);
+        let path = model::build_path(&build, &values);
+        let linux = path.join(&build.linux_dir);
+        let run_missing = !linux.join("run.sh").is_file();
+        let supports_install = fs::read_to_string(linux.join("setup.sh"))
+            .map(|text| text.contains("--install-compiler"))
+            .unwrap_or(false);
+        self.ui.meta = Some(BuildMeta {
+            version: model::build_version(&build, &values),
+            path: path.display().to_string(),
+            run_missing,
+            supports_install,
+            has_update: !build.update.repo.trim().is_empty(),
+        });
+    }
+
+    fn request_saves_info(&mut self) {
+        if self.ui.saves_info_pending {
+            return;
+        }
+        self.ui.saves_info_pending = true;
+        let saves_dir = self.core.saves_dir();
+        let backups_dir = self.core.backups_dir.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let info = saves::info(&saves_dir, &backups_dir);
+            let _ = tx.send(Event::SavesInfo(info));
+            ctx.request_repaint();
+        });
+    }
+
+    fn show_alert(&mut self, title: &str, text: impl Into<String>) {
+        self.ui.alert = Some(Alert {
+            title: title.to_string(),
+            text: text.into(),
+        });
+    }
+
+    fn start_drpc(&mut self) {
+        if self.ui.drpc_stop.is_some() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.ui.drpc_stop = Some(stop.clone());
+        let build_name = self
+            .core
+            .active_build()
+            .map(|build| build.name.clone())
+            .unwrap_or_else(|| "GTA VI".to_string());
+        self.ui
+            .push_log("[drpc] Discord Rich Presence starting".to_string().as_str());
+        drpc::spawn(
+            DRPC_CLIENT_ID.to_string(),
+            "Grand Theft Auto VI".to_string(),
+            build_name,
+            self.tx.clone(),
+            self.ctx.clone(),
+            stop,
+        );
+    }
+
+    fn stop_drpc(&mut self) {
+        if let Some(stop) = self.ui.drpc_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.ui.drpc_active = false;
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::Log(line) => self.ui.push_log(&line),
+                Event::FirstFrame => {
+                    self.ui.splash = false;
+                    self.ui.splash_started = None;
+                }
+                Event::RunFinished(code) => {
+                    self.ui.running = false;
+                    self.ui.splash = false;
+                    self.ui.splash_started = None;
+                    *self.ui.pid.lock().unwrap() = None;
+                    self.ui.status = match code {
+                        Some(code) => format!("Exited with code {code}"),
+                        None => "Exited (terminated by a signal)".to_string(),
+                    };
+                    self.refresh_meta();
+                    self.ui.saves_info_pending = false;
+                    self.request_saves_info();
+                }
+                Event::SavesInfo(info) => {
+                    self.ui.saves_info = Some(info.render());
+                    self.ui.saves_info_pending = false;
+                }
+                Event::UpdateChecked(result) => match result {
+                    Ok(CheckOutcome::UpToDate(tag)) => {
+                        self.ui.status = format!("Already up to date ({tag})");
+                        self.ui
+                            .push_log(format!("[updater] Already up to date ({tag})"));
+                    }
+                    Ok(CheckOutcome::Available(info)) => {
+                        self.ui.status = "Update available".to_string();
+                        self.ui
+                            .push_log(format!("[updater] {} is available", info.tag));
+                        self.ui.pending_update = Some(info);
+                    }
+                    Err(err) => {
+                        self.ui.status = "Update check failed".to_string();
+                        self.ui.push_log(format!("[updater] {err}"));
+                        self.show_alert("Update check failed", err);
+                    }
+                },
+                Event::UpdateApplied { build_id, result } => match result {
+                    Ok(tag) => {
+                        if let Some(values) = self.core.settings.builds.get_mut(&build_id) {
+                            values.installed_tag = tag.clone();
+                        }
+                        let _ = self.core.save_settings();
+                        self.refresh_meta();
+                        self.ui.status = format!("Updated to {tag}");
+                        self.ui
+                            .push_log(format!("[updater] Updated {build_id} to {tag}"));
+                        self.show_alert("Update complete", format!("Updated to {tag}"));
+                    }
+                    Err(err) => {
+                        self.ui.status = "Update failed".to_string();
+                        self.ui.push_log(format!("[updater] {err}"));
+                        self.show_alert("Update failed", err);
+                    }
+                },
+                Event::BackupDone(result) => match result {
+                    Ok(Some(path)) => {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.ui.push_log(format!("[saves] Backup {name}"));
+                        self.ui.status = format!("Backup written to {}", path.display());
+                        self.ui.saves_info_pending = false;
+                        self.request_saves_info();
+                    }
+                    Ok(None) => self.ui.status = "Nothing to back up yet".to_string(),
+                    Err(err) => {
+                        self.ui.status = "Backup failed".to_string();
+                        self.ui.push_log(format!("[saves] {err}"));
+                        self.show_alert("Backup failed", err);
+                    }
+                },
+                Event::RestoreDone(result) => match result {
+                    Ok(safety) => {
+                        if let Some(path) = safety {
+                            let name = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            self.ui
+                                .push_log(format!("[saves] Pre-restore backup {name}"));
+                        }
+                        self.ui.status = "Saves restored".to_string();
+                        self.ui.push_log("[saves] Restore complete");
+                        self.ui.saves_info_pending = false;
+                        self.request_saves_info();
+                    }
+                    Err(err) => {
+                        self.ui.status = "Restore failed".to_string();
+                        self.ui.push_log(format!("[saves] {err}"));
+                        self.show_alert("Restore failed", err);
+                    }
+                },
+                Event::DrpcActive(active) => {
+                    self.ui.drpc_active = active;
+                }
+            }
+        }
+    }
+
+    fn handle_action(&mut self, action: Action) {
+        match action {
+            Action::SwitchBuild(build_id) => {
+                self.core.settings.current_build = build_id;
+                let _ = self.core.save_settings();
+                self.refresh_meta();
+                self.ui.saves_info_pending = false;
+                self.request_saves_info();
+            }
+            Action::Launch => self.start_run(false),
+            Action::DryRun => self.start_run(true),
+            Action::Stop => self.stop_process(),
+            Action::Save => self.save_now(),
+            Action::CheckSetup => self.run_setup("--check"),
+            Action::InstallCompiler => self.run_setup("--install-compiler"),
+            Action::Update => self.check_updates(),
+            Action::ApplyUpdate(info) => self.apply_update(info),
+            Action::BackupNow => self.backup_now(),
+            Action::RestorePrompt => self.restore_prompt(),
+            Action::Restore(path) => self.restore_now(path),
+            Action::OpenSaves => {
+                if let Err(err) = util::open_path(&self.core.saves_dir()) {
+                    self.show_alert("Cannot open folder", err);
+                }
+            }
+            Action::OpenBuild => {
+                if let Some(build) = self.core.active_build().cloned() {
+                    let path = model::build_path(&build, &self.core.values(&build.id));
+                    if let Err(err) = util::open_path(&path) {
+                        self.show_alert("Cannot open folder", err);
+                    }
+                }
+            }
+            Action::BrowseGameExe => self.browse_game_exe(),
+            Action::BrowseGameDir => self.browse_game_dir(),
+            Action::BrowsePrefix => self.browse_prefix(),
+            Action::BrowseSaves => self.browse_saves(),
+            Action::BrowseProton => self.browse_proton(),
+            Action::BrowseOption(key) => self.browse_option(&key),
+            Action::DrpcToggled(enabled) => {
+                self.core.settings.drpc = enabled;
+                let _ = self.core.save_settings();
+                if enabled {
+                    self.start_drpc();
+                } else {
+                    self.stop_drpc();
+                }
+            }
+            Action::AddBuildStart => self.add_build_start(),
+            Action::AddBuildConfirm {
+                path,
+                name,
+                template,
+            } => self.add_build_confirm(path, name, template),
+            Action::SaveDirty => {
+                let _ = self.core.save_settings();
+                self.ui.saves_info_pending = false;
+                self.request_saves_info();
+            }
+        }
+    }
+
+    fn start_run(&mut self, dry: bool) {
+        if self.ui.running {
+            self.show_alert("Busy", "A process is already running.");
+            return;
+        }
+        let Some(build) = self.core.active_build().cloned() else {
+            self.show_alert("No build", "No builds in the registry.");
+            return;
+        };
+        let game = self.core.settings.game_path.trim().to_string();
+        if game.is_empty() {
+            self.show_alert(
+                "Missing game path",
+                format!("Select {GAME_EXE_NAME} or its folder first."),
+            );
+            return;
+        }
+        let values = self.core.values(&build.id);
+        let run_sh = model::build_linux_dir(&build, &values).join("run.sh");
+        if !run_sh.is_file() {
+            self.show_alert(
+                "Build not found",
+                format!(
+                    "{} does not exist.\n\nFix the path in {} or reinstall the build.",
+                    run_sh.display(),
+                    self.core.overlay_path().display()
+                ),
+            );
+            return;
+        }
+        let _ = self.core.save_settings();
+
+        if self.core.settings.backup_before_launch {
+            match saves::snapshot(&self.core.saves_dir(), &self.core.backups_dir, &build.id) {
+                Ok(Some(archive)) => {
+                    let name = archive
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.ui.push_log(format!("[saves] Backup {name}"));
+                    saves::prune(&self.core.backups_dir, self.core.settings.backup_keep);
+                }
+                Ok(None) => {}
+                Err(err) => self.ui.push_log(format!("[saves] Backup failed: {err}")),
+            }
+        }
+
+        let env = self.core.environment(&build);
+        let mut cmd = self.core.command(&build);
+        if dry {
+            cmd.insert(1, "--dry-run".to_string());
+        }
+        self.ui.push_log(format!("$ {}", util::shell_join(&cmd)));
+        self.ui.status = if dry {
+            "Dry run...".to_string()
+        } else {
+            format!("Launching {}", build.name)
+        };
+        self.ui.running = true;
+        if !dry {
+            self.ui.splash = true;
+            self.ui.splash_started = Some(Instant::now());
+        }
+        if let Err(err) = spawn_run(
+            cmd,
+            env,
+            !dry,
+            self.tx.clone(),
+            self.ctx.clone(),
+            self.ui.pid.clone(),
+        ) {
+            self.ui.running = false;
+            self.ui.splash = false;
+            self.ui.splash_started = None;
+            self.show_alert("Launch failed", err);
+        }
+        self.ui.saves_info_pending = false;
+        self.request_saves_info();
+    }
+
+    fn run_setup(&mut self, flag: &str) {
+        if self.ui.running {
+            self.show_alert("Busy", "A process is already running.");
+            return;
+        }
+        let Some(build) = self.core.active_build().cloned() else {
+            return;
+        };
+        let values = self.core.values(&build.id);
+        let setup = model::build_linux_dir(&build, &values).join("setup.sh");
+        if !setup.is_file() {
+            self.show_alert(
+                "Setup missing",
+                format!("{} does not exist.", setup.display()),
+            );
+            return;
+        }
+        let env = self.core.environment(&build);
+        let cmd = vec![setup.to_string_lossy().into_owned(), flag.to_string()];
+        self.ui.push_log(format!("$ {}", util::shell_join(&cmd)));
+        self.ui.status = format!("Running setup.sh {flag}");
+        self.ui.running = true;
+        if let Err(err) = spawn_run(
+            cmd,
+            env,
+            false,
+            self.tx.clone(),
+            self.ctx.clone(),
+            self.ui.pid.clone(),
+        ) {
+            self.ui.running = false;
+            self.show_alert("Setup failed", err);
+        }
+    }
+
+    fn stop_process(&mut self) {
+        let pid = *self.ui.pid.lock().unwrap();
+        if let Some(pid) = pid {
+            let result = unsafe { libc::killpg(pid as i32, libc::SIGTERM) };
+            if result == 0 {
+                self.ui.push_log(
+                    "[launcher] Sent SIGTERM to the process group"
+                        .to_string()
+                        .as_str(),
+                );
+            } else {
+                let err = std::io::Error::last_os_error();
+                self.ui.push_log(format!("[launcher] Stop failed: {err}"));
+            }
+        }
+    }
+
+    fn save_now(&mut self) {
+        match self.core.save_settings() {
+            Ok(()) => {
+                self.ui.status = format!("Saved {}", self.core.settings_path().display());
+                self.ui.push_log(format!(
+                    "[launcher] Settings saved to {}",
+                    self.core.settings_path().display()
+                ));
+                self.ui.saves_info_pending = false;
+                self.request_saves_info();
+            }
+            Err(err) => self.show_alert("Save failed", err),
+        }
+    }
+
+    fn browse_game_exe(&mut self) {
+        let current = model::expand(&self.core.settings.game_path);
+        let start = if current.is_file() {
+            current
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(model::home_dir)
+        } else if current.is_dir() {
+            current
+        } else {
+            model::home_dir()
+        };
+        if let Some(path) = util::pick_exe(&start) {
+            self.core.settings.game_path = path;
+            let _ = self.core.save_settings();
+            self.ui.status = "Game path updated".to_string();
+        }
+    }
+
+    fn browse_game_dir(&mut self) {
+        let start = model::expand(&self.core.settings.game_path);
+        let start = if start.is_dir() {
+            start
+        } else {
+            model::home_dir()
+        };
+        if let Some(path) = util::pick_folder(&start) {
+            self.core.settings.game_path = path;
+            let _ = self.core.save_settings();
+            self.ui.status = "Game path updated".to_string();
+        }
+    }
+
+    fn browse_prefix(&mut self) {
+        let Some(build) = self.core.active_build().cloned() else {
+            return;
+        };
+        let values = self.core.values(&build.id);
+        let prefix = if values.prefix.trim().is_empty() {
+            build.prefix_default
+        } else {
+            values.prefix
+        };
+        let start = model::expand(&prefix);
+        let start = if start.is_dir() {
+            start
+        } else {
+            model::home_dir()
+        };
+        if let Some(path) = util::pick_folder(&start) {
+            self.core
+                .settings
+                .builds
+                .entry(build.id)
+                .or_default()
+                .prefix = path;
+            let _ = self.core.save_settings();
+        }
+    }
+
+    fn browse_saves(&mut self) {
+        let start = self.core.saves_dir();
+        if let Some(path) = util::pick_folder(&start) {
+            self.core.settings.saves_dir = path;
+            let _ = self.core.save_settings();
+            self.ui.saves_info_pending = false;
+            self.request_saves_info();
+        }
+    }
+
+    fn browse_proton(&mut self) {
+        let Some(build) = self.core.active_build().cloned() else {
+            return;
+        };
+        if let Some(path) = util::pick_folder(&model::home_dir()) {
+            self.core
+                .settings
+                .builds
+                .entry(build.id)
+                .or_default()
+                .proton = path;
+            let _ = self.core.save_settings();
+        }
+    }
+
+    fn browse_option(&mut self, key: &str) {
+        let Some(build) = self.core.active_build().cloned() else {
+            return;
+        };
+        let start = model::home_dir();
+        if let Some(path) = util::pick_folder(&start) {
+            self.core
+                .settings
+                .builds
+                .entry(build.id)
+                .or_default()
+                .options
+                .insert(key.to_string(), Value::String(path));
+            let _ = self.core.save_settings();
+        }
+    }
+
+    fn backup_now(&mut self) {
+        let saves_dir = self.core.saves_dir();
+        let backups_dir = self.core.backups_dir.clone();
+        let build_id = self.core.settings.current_build.clone();
+        let keep = self.core.settings.backup_keep;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.ui.status = "Backing up saves...".to_string();
+        std::thread::spawn(move || {
+            let result = saves::snapshot(&saves_dir, &backups_dir, &build_id).inspect(|archive| {
+                if archive.is_some() {
+                    saves::prune(&backups_dir, keep);
+                }
+            });
+            let _ = tx.send(Event::BackupDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn restore_prompt(&mut self) {
+        let entries = saves::list(&self.core.backups_dir);
+        if entries.is_empty() {
+            self.show_alert(
+                "No backups",
+                format!("No backups in {} yet.", self.core.backups_dir.display()),
+            );
+            return;
+        }
+        self.ui.restore_entries = entries;
+        self.ui.restore_open = true;
+    }
+
+    fn restore_now(&mut self, path: PathBuf) {
+        let saves_dir = self.core.saves_dir();
+        let backups_dir = self.core.backups_dir.clone();
+        let build_id = self.core.settings.current_build.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.ui.status = "Restoring saves...".to_string();
+        std::thread::spawn(move || {
+            let result = saves::restore(&path, &saves_dir, &backups_dir, &build_id);
+            let _ = tx.send(Event::RestoreDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn check_updates(&mut self) {
+        let Some(build) = self.core.active_build().cloned() else {
+            return;
+        };
+        let repo = build.update.repo.trim().to_string();
+        if repo.is_empty() {
+            self.show_alert(
+                "No updater",
+                format!("{} has no update source configured.", build.name),
+            );
+            return;
+        }
+        if self.ui.running {
+            self.show_alert("Busy", "Stop the running process before updating.");
+            return;
+        }
+        let values = self.core.values(&build.id);
+        let installed = model::build_version(&build, &values);
+        let asset_glob = build.update.asset_glob.clone();
+        let build_id = build.id.clone();
+        let build_name = build.name.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.ui.status = format!("Checking {repo}...");
+        self.ui
+            .push_log(format!("[updater] Checking {repo} for {asset_glob}"));
+        std::thread::spawn(move || {
+            let result = updater::check(&repo, &asset_glob).and_then(|found| {
+                let Some((tag, asset)) = found else {
+                    return Err(format!("No asset matching {asset_glob} in recent releases"));
+                };
+                if !updater::should_update(&installed, &tag) {
+                    return Ok(CheckOutcome::UpToDate(tag));
+                }
+                Ok(CheckOutcome::Available(updater::UpdateInfo {
+                    build_id,
+                    build_name,
+                    tag,
+                    installed,
+                    asset_name: asset.name,
+                    asset_size: asset.size,
+                    asset_url: asset.browser_download_url,
+                }))
+            });
+            let _ = tx.send(Event::UpdateChecked(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_update(&mut self, info: updater::UpdateInfo) {
+        let Some(build) = self.core.active_build().cloned() else {
+            return;
+        };
+        let values = self.core.values(&build.id);
+        let target = model::build_path(&build, &values);
+        let preserve = build.update.preserve.clone();
+        let clear_cache: Vec<PathBuf> = build
+            .update
+            .clear_cache
+            .iter()
+            .map(|path| model::expand(path))
+            .collect();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let build_id = info.build_id.clone();
+        let tag = info.tag.clone();
+        self.ui.status = format!("Downloading {}...", info.asset_name);
+        self.ui.push_log(format!(
+            "[updater] Downloading {} ({})",
+            info.asset_name,
+            util::human_size(info.asset_size)
+        ));
+        std::thread::spawn(move || {
+            let result =
+                updater::apply(&target, &info.asset_url, &preserve, &clear_cache).map(|_| tag);
+            let _ = tx.send(Event::UpdateApplied { build_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn add_build_start(&mut self) {
+        let Some(folder) = util::pick_folder(&model::home_dir()) else {
+            return;
+        };
+        let path = PathBuf::from(&folder);
+        if !path.join("linux").join("run.sh").is_file() {
+            self.show_alert(
+                "Not a build",
+                format!("{folder}/linux/run.sh was not found in that folder."),
+            );
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Build".to_string());
+        let template = detect_template(&path);
+        self.ui.add_build = Some(ui::AddBuildDraft {
+            path,
+            name,
+            template,
+        });
+    }
+
+    fn add_build_confirm(&mut self, path: PathBuf, name: String, template: String) {
+        let name = if name.trim().is_empty() {
+            "Build".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let base = slug(&name);
+        let mut build_id = base.clone();
+        let mut suffix = 2;
+        while self.core.builds.iter().any(|build| build.id == build_id) {
+            build_id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+
+        let mut entry = if template.trim().is_empty() {
+            generic_template()
+        } else {
+            model::entry_template(DEFAULT_REGISTRY, &template).unwrap_or_else(generic_template)
+        };
+        if !entry.is_object() {
+            entry = generic_template();
+        }
+        entry["id"] = Value::String(build_id.clone());
+        entry["name"] = Value::String(name);
+        entry["path"] = Value::String(path.to_string_lossy().into_owned());
+        entry["order"] = json!((self.core.builds.len() as i64) * 10 + 100);
+
+        let overlay_path = self.core.overlay_path();
+        let mut overlay = fs::read_to_string(&overlay_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or_else(|| json!({"builds": {}}));
+        if !overlay
+            .get("builds")
+            .map(|value| value.is_object())
+            .unwrap_or(false)
+        {
+            overlay["builds"] = json!({});
+        }
+        if let Some(builds) = overlay
+            .get_mut("builds")
+            .and_then(|value| value.as_object_mut())
+        {
+            builds.insert(build_id.clone(), entry);
+        }
+        if let Err(err) = util::write_json_atomic(&overlay_path, &overlay) {
+            self.show_alert("Cannot add build", err);
+            return;
+        }
+
+        let warnings = self.core.reload_registry();
+        for warning in warnings {
+            self.ui.push_log(&warning);
+        }
+        self.core.settings.current_build = build_id.clone();
+        let _ = self.core.save_settings();
+        self.refresh_meta();
+        self.ui.status = format!("Added build {build_id}");
+        self.ui.push_log(format!(
+            "[launcher] Added build {build_id} at {}",
+            path.display()
+        ));
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+        ui::draw(ctx, &mut self.core, &mut self.ui);
+        let actions = std::mem::take(&mut self.ui.actions);
+        for action in actions {
+            self.handle_action(action);
+        }
+        if self.ui.pending_launch {
+            self.ui.pending_launch = false;
+            self.handle_action(Action::Launch);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.core.save_settings();
+        self.stop_drpc();
+        let pid = *self.ui.pid.lock().unwrap();
+        if let Some(pid) = pid {
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+fn apply_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = egui::Color32::from_rgb(12, 12, 18);
+    visuals.window_fill = egui::Color32::from_rgb(18, 18, 24);
+    visuals.extreme_bg_color = egui::Color32::from_rgba_unmultiplied(10, 10, 16, 225);
+    visuals.faint_bg_color = egui::Color32::from_rgba_unmultiplied(24, 24, 32, 160);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgba_unmultiplied(24, 24, 32, 215);
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgba_unmultiplied(24, 24, 32, 215);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgba_unmultiplied(48, 48, 68, 235);
+    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgba_unmultiplied(48, 48, 68, 235);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgba_unmultiplied(60, 60, 84, 240);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(62, 86, 130);
+    visuals.window_stroke = egui::Stroke::new(
+        1.0_f32,
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+    );
+    ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(9.0, 4.0);
+    });
+}
+
+fn spawn_run(
+    cmd: Vec<String>,
+    env: BTreeMap<String, String>,
+    watch_first_frame: bool,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+    pid_slot: Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<(), String> {
+    if cmd.is_empty() {
+        return Err("empty command".to_string());
+    }
+    let program = cmd[0].clone();
+    let path = PathBuf::from(&program);
+    if program.ends_with(".sh") {
+        if let Ok(metadata) = fs::metadata(&path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode();
+            if mode & 0o111 == 0 {
+                let mut permissions = metadata.permissions();
+                permissions.set_mode(mode | 0o755);
+                let _ = fs::set_permissions(&path, permissions);
+            }
+        }
+    }
+
+    let mut command = Command::new(&program);
+    command
+        .args(&cmd[1..])
+        .current_dir(path.parent().unwrap_or(Path::new(".")))
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.process_group(0);
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("spawn {program}: {err}"))?;
+    let pid = child.id();
+    *pid_slot.lock().unwrap() = Some(pid);
+
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(spawn_reader(
+            stdout,
+            watch_first_frame,
+            tx.clone(),
+            ctx.clone(),
+        ));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(spawn_reader(
+            stderr,
+            watch_first_frame,
+            tx.clone(),
+            ctx.clone(),
+        ));
+    }
+
+    let tx = tx.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let status = child.wait();
+        for reader in readers {
+            let _ = reader.join();
+        }
+        *pid_slot.lock().unwrap() = None;
+        let code = status.ok().and_then(|status| status.code());
+        let _ = tx.send(Event::RunFinished(code));
+        ctx.request_repaint();
+    });
+    Ok(())
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
+    pipe: R,
+    watch_first_frame: bool,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            match reader.read_until(b'\n', &mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&buffer);
+                    let line = text.trim_end_matches(['\n', '\r']);
+                    if watch_first_frame && line.contains(FIRST_FRAME_MARKER) {
+                        let _ = tx.send(Event::FirstFrame);
+                    }
+                    let _ = tx.send(Event::Log(line.to_string()));
+                    ctx.request_repaint();
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn slug(name: &str) -> String {
+    let mut result = String::new();
+    let mut last_dash = false;
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            result.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            result.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = result.trim_matches('-');
+    if trimmed.is_empty() {
+        "build".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn detect_template(path: &Path) -> String {
+    let Ok(read_dir) = fs::read_dir(path) else {
+        return String::new();
+    };
+    let names: Vec<String> = read_dir
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+        .filter(|name| name.ends_with(".exe"))
+        .collect();
+    if names.iter().any(|name| name.contains("vodka")) {
+        return "vodka".to_string();
+    }
+    if names.iter().any(|name| name.contains("larp")) {
+        if path.to_string_lossy().to_lowercase().contains("amd") {
+            return "larp-amd".to_string();
+        }
+        return "larp".to_string();
+    }
+    String::new()
+}
+
+fn generic_template() -> Value {
+    json!({
+        "id": "",
+        "name": "",
+        "order": 50,
+        "path": "",
+        "linux_dir": "linux",
+        "exe_hint": "",
+        "prefix_default": "~/.local/share/vi-launcher/pfx",
+        "env": {},
+        "options": [
+            {"key": "--console", "label": "Console", "type": "arg-combo",
+             "values": ["series-x", "series-s"], "default": "series-x"},
+            {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo",
+             "values": ["60", "40", "30", "120", "0"], "default": "60"},
+            {"key": "LARP_DISPLAY_MODE", "label": "Borderless fullscreen",
+             "type": "env-check", "on": "borderless", "off": "", "default": true},
+            {"key": "MANGOHUD", "label": "MangoHud",
+             "type": "env-check", "on": "1", "off": "", "default": true}
+        ],
+        "update": {},
+        "version": {}
+    })
+}
+
+fn acquire_lock(path: &Path) -> Option<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+fn window_icon() -> Option<egui::IconData> {
+    let image = image::load_from_memory(include_bytes!("../icon.png"))
+        .ok()?
+        .to_rgba8();
+    Some(egui::IconData {
+        rgba: image.clone().into_raw(),
+        width: image.width(),
+        height: image.height(),
+    })
+}
+
+fn print_help() {
+    println!("{APP_NAME}");
+    println!();
+    println!("Usage: vi-launcher [--launch] [--print-env [build-id]]");
+    println!();
+    println!("  --launch             start the current build after the window opens");
+    println!("  --print-env [id]     print the resolved command and environment and exit");
+    println!("  -h, --help           show this help");
+}
+
+fn print_env(requested: Option<String>) {
+    let core = Core::new();
+    let build_id = requested.unwrap_or_else(|| core.settings.current_build.clone());
+    let Some(build) = core.builds.iter().find(|build| build.id == build_id) else {
+        eprintln!(
+            "unknown build {build_id}; known: {}",
+            core.builds
+                .iter()
+                .map(|build| build.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return;
+    };
+    let values = core.values(&build.id);
+    println!("build: {}", build.id);
+    println!("name: {}", build.name);
+    println!("version: {}", model::build_version(build, &values));
+    println!("path: {}", model::build_path(build, &values).display());
+    println!(
+        "run: {}",
+        model::build_linux_dir(build, &values)
+            .join("run.sh")
+            .display()
+    );
+    println!("cmd: {}", util::shell_join(&core.command(build)));
+    println!("env:");
+    for (key, value) in core.environment(build) {
+        println!("  {key}={}", util::shell_quote(&value));
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print_help();
+        return;
+    }
+    if let Some(position) = args.iter().position(|arg| arg == "--print-env") {
+        let id = args
+            .get(position + 1)
+            .filter(|arg| !arg.starts_with("--"))
+            .cloned();
+        print_env(id);
+        return;
+    }
+
+    let auto_launch = args.iter().any(|arg| arg == "--launch");
+    let config_dir = model::config_home().join("vi-launcher");
+    if let Err(err) = fs::create_dir_all(&config_dir) {
+        util::notify_error(APP_NAME, &format!("{}: {err}", config_dir.display()));
+        return;
+    }
+    let Some(lock) = acquire_lock(&config_dir.join("launcher.lock")) else {
+        util::notify_error(APP_NAME, "VI Launcher is already running.");
+        return;
+    };
+
+    let core = Core::new();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([940.0, 860.0])
+        .with_min_inner_size([780.0, 620.0])
+        .with_title(APP_NAME)
+        .with_app_id("vi-launcher");
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(move |creation| Ok(Box::new(App::new(core, creation, lock, auto_launch)))),
+    );
+    if let Err(err) = result {
+        eprintln!("vi-launcher: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install VI Launcher for the current user: settings seed, icon and menu entry.
+# Install VI Launcher for the current user: build the Rust binary, install it
+# to ~/.local/bin, seed settings, and create a single menu entry.
 # Re-running is safe: it never overwrites settings that already exist.
 set -euo pipefail
 
@@ -9,9 +10,19 @@ data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 config_dir=$config_home/vi-launcher
 settings=$config_dir/settings.json
 saves_dir=$data_home/vi-launcher/saves
+bin_dir=$HOME/.local/bin
 
 mkdir -p -- "$config_dir" "$data_home/vi-launcher/backups" "$data_home/vi-launcher/logs" \
-    "$saves_dir" "$data_home/applications" "$data_home/icons/hicolor/256x256/apps"
+    "$saves_dir" "$data_home/applications" "$data_home/icons/hicolor/256x256/apps" "$bin_dir"
+
+# Build the Rust binary.
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "cargo is required to build VI Launcher" >&2
+    exit 1
+fi
+(cd -- "$project_dir" && cargo build --release)
+
+install --mode=0755 -- "$project_dir/target/release/vi-launcher" "$bin_dir/vi-launcher"
 
 if [[ ! -f $settings ]]; then
     python3 - "$settings" "$saves_dir" <<'PY'
@@ -32,6 +43,7 @@ settings = {
     "migrated": False,
     "hide_legacy_builds": [],
     "builds": {},
+    "drpc": False,
 }
 
 legacy = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "larp" / "linux.env"
@@ -95,7 +107,7 @@ cat > "$desktop" <<EOF
 Type=Application
 Name=VI Launcher
 Comment=One launcher for LARP, LARP-AMD, VODKA and future builds
-Exec=/usr/bin/python3 $project_dir/vi_launcher.py
+Exec=$bin_dir/vi-launcher
 Path=$project_dir
 Icon=vi-launcher
 Terminal=false
@@ -116,5 +128,5 @@ command -v update-desktop-database >/dev/null && update-desktop-database "$data_
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t "$data_home/icons/hicolor" >/dev/null 2>&1 || true
 command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 
-echo "Installed $project_dir/vi_launcher.py"
+echo "Installed $bin_dir/vi-launcher"
 echo "Menu entry: $desktop"

@@ -1,0 +1,555 @@
+use crate::model::{self, Build, BuildValues};
+use crate::updater;
+use crate::util;
+use crate::{saves, ui, Core, DEFAULT_REGISTRY};
+use eframe::egui;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::Path;
+
+fn temp(tag: &str) -> util::TempDir {
+    util::TempDir::new(&format!("test-{tag}"))
+}
+
+fn sample_build() -> Build {
+    serde_json::from_value(json!({
+        "id": "test",
+        "name": "TEST",
+        "path": "/tmp/does-not-matter",
+        "linux_dir": "linux",
+        "prefix_default": "~/.local/share/test/pfx",
+        "runner_env": "VODKA_RUNNER",
+        "runners": ["proton", "wine"],
+        "env": {"LARP_LINUX_DLSS_DIR": "~/.local/share/test/dlss"},
+        "options": [
+            {"key": "--console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-x"},
+            {"key": "LARP_FRAME_RATE", "type": "env-combo", "values": ["60"], "default": "60"},
+            {"key": "LARP_DISPLAY_MODE", "type": "env-check", "on": "borderless", "off": "", "default": false},
+            {"key": "LARP_AMD_GLASS_PREPASS", "type": "env-check", "on": "", "off": "0", "default": true},
+            {"key": "LARP_FSR_PATH", "type": "env-dir", "default": ""}
+        ]
+    }))
+    .unwrap()
+}
+
+fn values(options: BTreeMap<String, Value>, extra_env: &str) -> BuildValues {
+    BuildValues {
+        path: String::new(),
+        prefix: "~/.local/share/test/pfx".to_string(),
+        proton: String::new(),
+        runner: "proton".to_string(),
+        options,
+        extra_args: String::new(),
+        extra_env: extra_env.to_string(),
+        installed_tag: String::new(),
+    }
+}
+
+use std::collections::BTreeMap;
+
+#[test]
+fn expand_handles_home_and_variables() {
+    assert_eq!(model::expand("~/x"), model::home_dir().join("x"));
+    std::env::set_var("VI_LAUNCHER_TEST_VAR", "value");
+    assert_eq!(
+        model::expand("$VI_LAUNCHER_TEST_VAR/y"),
+        std::path::PathBuf::from("value/y")
+    );
+}
+
+#[test]
+fn deep_merge_keeps_siblings() {
+    let mut base = json!({"a": 1, "b": {"c": 2, "d": 3}});
+    model::deep_merge(&mut base, &json!({"b": {"c": 9}}));
+    assert_eq!(base, json!({"a": 1, "b": {"c": 9, "d": 3}}));
+}
+
+#[test]
+fn registry_merges_overlay_and_adds_builds() {
+    let temp = temp("registry");
+    let overlay = temp.path.join("builds.json");
+    fs::write(
+        &overlay,
+        r#"{
+            "builds": {
+                "larp": {"path": "/moved/larp"},
+                "extra": {
+                    "id": "extra", "name": "Extra", "order": 40,
+                    "path": "/builds/extra", "linux_dir": "linux"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let registry = model::load_registry(DEFAULT_REGISTRY, &overlay);
+    assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
+    let ids: Vec<&str> = registry
+        .builds
+        .iter()
+        .map(|build| build.id.as_str())
+        .collect();
+    assert_eq!(ids, ["larp", "larp-amd", "vodka", "extra"]);
+    assert_eq!(
+        registry
+            .builds
+            .iter()
+            .find(|build| build.id == "larp")
+            .unwrap()
+            .path,
+        "/moved/larp"
+    );
+    assert_eq!(
+        registry
+            .builds
+            .iter()
+            .find(|build| build.id == "larp")
+            .unwrap()
+            .update
+            .repo,
+        "gamingwithhomie/larp"
+    );
+}
+
+#[test]
+fn default_registry_is_valid() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
+    assert_eq!(registry.builds.len(), 3);
+    for build in &registry.builds {
+        assert!(!build.path.is_empty());
+        assert!(!build.linux_dir.is_empty());
+        for option in &build.options {
+            assert!(
+                ["arg-combo", "env-combo", "env-check", "env-dir", "env-text"]
+                    .contains(&option.kind.as_str())
+            );
+            assert!(!option.key.is_empty());
+        }
+    }
+}
+
+#[test]
+fn build_command_places_args_after_separator() {
+    let build = sample_build();
+    let mut options = BTreeMap::new();
+    options.insert("--console".to_string(), Value::String("series-x".into()));
+    let command = model::build_command(
+        &build,
+        &values(options, ""),
+        "/games/GTAVI/",
+        "--stream-budget 8000",
+    );
+    assert_eq!(
+        command,
+        vec![
+            "/tmp/does-not-matter/linux/run.sh",
+            "/games/GTAVI/",
+            "--",
+            "--console",
+            "series-x",
+            "--stream-budget",
+            "8000"
+        ]
+    );
+}
+
+#[test]
+fn environment_has_shared_saves_and_options() {
+    let build = sample_build();
+    let mut options = BTreeMap::new();
+    options.insert("LARP_FRAME_RATE".to_string(), Value::String("40".into()));
+    options.insert("LARP_AMD_GLASS_PREPASS".to_string(), Value::Bool(false));
+    let env = model::build_environment(
+        &build,
+        &values(options, "LARP_LOOP_SHAPE=1"),
+        "/games/GTAVI/",
+        "~/.local/share/test/pfx",
+        "/opt/Proton",
+        Path::new("/data/vi/saves"),
+        Path::new("/data/vi/logs/test.log"),
+    );
+    assert_eq!(env["LARP_LINUX_DATA"], "/data/vi/saves");
+    assert_eq!(env["LARP_GAME_EXE"], "/games/GTAVI/");
+    assert_eq!(
+        env["WINEPREFIX"],
+        model::home_dir()
+            .join(".local/share/test/pfx")
+            .to_string_lossy()
+    );
+    assert_eq!(env["PROTONPATH"], "/opt/Proton");
+    assert_eq!(env["VODKA_RUNNER"], "proton");
+    assert_eq!(env["LARP_FRAME_RATE"], "40");
+    assert_eq!(env["LARP_AMD_GLASS_PREPASS"], "0");
+    assert_eq!(env["LARP_LOOP_SHAPE"], "1");
+    assert_eq!(
+        env["LARP_LINUX_DLSS_DIR"],
+        model::home_dir()
+            .join(".local/share/test/dlss")
+            .to_string_lossy()
+    );
+    assert_eq!(env["LARP_LINUX_LOG"], "/data/vi/logs/test.log");
+    assert!(!env.contains_key("LARP_DISPLAY_MODE"));
+    assert!(!env.contains_key("LARP_UPSCALER"));
+}
+
+#[test]
+fn option_defaults_and_empty_values() {
+    let build = sample_build();
+    let env = model::build_environment(
+        &build,
+        &values(BTreeMap::new(), ""),
+        "/games/GTAVI/",
+        "",
+        "",
+        Path::new("/saves"),
+        Path::new("/logs/x.log"),
+    );
+    assert_eq!(env["LARP_FRAME_RATE"], "60");
+    assert!(!env.contains_key("LARP_AMD_GLASS_PREPASS"));
+    assert!(!env.contains_key("LARP_DISPLAY_MODE"));
+    assert!(!env.contains_key("WINEPREFIX"));
+    assert!(!env.contains_key("PROTONPATH"));
+
+    let mut options = BTreeMap::new();
+    options.insert("LARP_FRAME_RATE".to_string(), Value::String(String::new()));
+    options.insert("LARP_FSR_PATH".to_string(), Value::String(String::new()));
+    let env = model::build_environment(
+        &build,
+        &values(options, ""),
+        "/games/GTAVI/",
+        "",
+        "",
+        Path::new("/saves"),
+        Path::new("/logs/x.log"),
+    );
+    assert!(!env.contains_key("LARP_FRAME_RATE"));
+    assert!(!env.contains_key("LARP_FSR_PATH"));
+}
+
+#[test]
+fn display_mode_check_uses_on_value() {
+    let build = sample_build();
+    let mut options = BTreeMap::new();
+    options.insert("LARP_DISPLAY_MODE".to_string(), Value::Bool(true));
+    let env = model::build_environment(
+        &build,
+        &values(options, ""),
+        "/g",
+        "",
+        "",
+        Path::new("/saves"),
+        Path::new("/logs/x.log"),
+    );
+    assert_eq!(env["LARP_DISPLAY_MODE"], "borderless");
+}
+
+#[test]
+fn version_comes_from_marker_or_installed_tag() {
+    let temp = temp("version");
+    fs::write(
+        temp.path.join("BUILD.txt"),
+        "LarpCity v1.3.0-linux - Linux/Proton (UPDATE)\n",
+    )
+    .unwrap();
+    let build: Build = serde_json::from_value(json!({
+        "id": "x",
+        "path": temp.path.to_string_lossy(),
+        "version": {"file": "BUILD.txt", "regex": "v\\d+\\.\\d+\\.\\d+"}
+    }))
+    .unwrap();
+    let mut state = BuildValues::default();
+    assert_eq!(model::build_version(&build, &state), "v1.3.0");
+    state.installed_tag = "v1.3.1".to_string();
+    assert_eq!(model::build_version(&build, &state), "v1.3.1");
+}
+
+#[test]
+fn wildcard_matching() {
+    assert!(util::wildcard_match(
+        "*-linux-UPDATE.zip",
+        "Larp-v1.3.1-linux-UPDATE.zip"
+    ));
+    assert!(util::wildcard_match("larp-amd-*.zip", "larp-amd-4.7.3.zip"));
+    assert!(util::wildcard_match("vodka-win64.zip", "vodka-win64.zip"));
+    assert!(!util::wildcard_match("*.zip", "notes.txt"));
+    assert!(util::wildcard_match("bin/*.dll", "bin/d3d12.dll"));
+    assert!(util::wildcard_match("bin/d3d12.dll", "bin/d3d12.dll"));
+}
+
+#[test]
+fn shell_split_and_join() {
+    assert_eq!(
+        model::split_args("--stream-budget 8000 \"a b\" 'c d'"),
+        vec!["--stream-budget", "8000", "a b", "c d"]
+    );
+    assert_eq!(util::shell_quote("simple"), "simple");
+    assert_eq!(util::shell_quote("a b"), "'a b'");
+    assert_eq!(util::shell_quote("it's"), "'it'\\''s'");
+}
+
+#[test]
+fn env_text_parsing() {
+    let parsed =
+        model::parse_env_text("# comment\nLARP_LOOP_SHAPE=1\n\nA=\"quoted value\"\nBARE\nC='x'\n");
+    assert_eq!(parsed["LARP_LOOP_SHAPE"], "1");
+    assert_eq!(parsed["A"], "quoted value");
+    assert_eq!(parsed["C"], "x");
+    assert!(!parsed.contains_key("BARE"));
+}
+
+#[test]
+fn human_sizes() {
+    assert_eq!(util::human_size(512), "512 B");
+    assert_eq!(util::human_size(2048), "2.0 KB");
+    assert_eq!(util::human_size(3 * 1024 * 1024), "3.0 MB");
+}
+
+#[test]
+fn saves_snapshot_prune_restore() {
+    let temp = temp("saves");
+    let saves = temp.path.join("saves");
+    let backups = temp.path.join("backups");
+    fs::create_dir_all(saves.join("TITLE").join("saves")).unwrap();
+    fs::write(saves.join("TITLE/saves/profile.bin"), b"original").unwrap();
+
+    let first = saves::snapshot(&saves, &backups, "larp").unwrap().unwrap();
+    assert!(first.is_file());
+
+    fs::write(saves.join("TITLE/saves/profile.bin"), b"changed").unwrap();
+    fs::write(saves.join("TITLE/saves/extra.bin"), b"extra").unwrap();
+
+    let safety = saves::restore(&first, &saves, &backups, "larp").unwrap();
+    assert!(safety.is_some());
+    assert_eq!(
+        fs::read(saves.join("TITLE/saves/profile.bin")).unwrap(),
+        b"original"
+    );
+    assert!(fs::read_dir(&backups).unwrap().count() >= 2);
+
+    for _ in 0..4 {
+        saves::snapshot(&saves, &backups, "larp").unwrap();
+    }
+    let removed = saves::prune(&backups, 2);
+    assert!(!removed.is_empty());
+    assert_eq!(saves::list(&backups).len(), 2);
+}
+
+#[test]
+fn empty_saves_have_no_snapshot() {
+    let temp = temp("empty-saves");
+    fs::create_dir_all(temp.path.join("saves")).unwrap();
+    assert!(
+        saves::snapshot(&temp.path.join("saves"), &temp.path.join("backups"), "x")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn migration_copies_and_skips_logs() {
+    let temp = temp("migrate");
+    let legacy = temp.path.join("legacy");
+    fs::create_dir_all(legacy.join("TITLE").join("saves")).unwrap();
+    fs::write(legacy.join("TITLE/saves/profile.bin"), b"save").unwrap();
+    fs::write(legacy.join("stalls.log"), b"noise").unwrap();
+    let saves = temp.path.join("shared");
+
+    let imported = saves::migrate(&saves, std::slice::from_ref(&legacy));
+    assert_eq!(imported, vec![legacy.display().to_string()]);
+    assert!(saves.join("TITLE/saves/profile.bin").is_file());
+    assert!(!saves.join("stalls.log").exists());
+
+    fs::write(saves.join("TITLE/saves/profile.bin"), b"newer").unwrap();
+    assert!(saves::migrate(&saves, &[legacy]).is_empty());
+    assert_eq!(
+        fs::read(saves.join("TITLE/saves/profile.bin")).unwrap(),
+        b"newer"
+    );
+}
+
+#[test]
+fn updater_prefers_stable_releases() {
+    let payload = r#"[
+        {"tag_name": "v2", "prerelease": true, "assets": [{"name": "app-v2.zip", "browser_download_url": "u2"}]},
+        {"tag_name": "v1", "prerelease": false, "assets": [
+            {"name": "app-v1.zip", "browser_download_url": "u1"},
+            {"name": "app-v1-src.zip", "browser_download_url": "us"}
+        ]}
+    ]"#;
+    let (tag, asset) = updater::select_asset(payload, "app-v*.zip")
+        .unwrap()
+        .unwrap();
+    assert_eq!(tag, "v1");
+    assert_eq!(asset.name, "app-v1.zip");
+
+    let payload = r#"[
+        {"tag_name": "v2", "prerelease": true, "assets": [{"name": "app-v2.zip", "browser_download_url": "u2"}]}
+    ]"#;
+    let (tag, _) = updater::select_asset(payload, "app-v*.zip")
+        .unwrap()
+        .unwrap();
+    assert_eq!(tag, "v2");
+
+    assert!(updater::select_asset("[]", "app-*.zip").unwrap().is_none());
+    let error = updater::select_asset(r#"{"message": "rate limited"}"#, "x").unwrap_err();
+    assert!(error.contains("rate limited"));
+}
+
+#[test]
+fn updater_archive_root() {
+    let temp = temp("archive");
+    assert_eq!(updater::archive_root(&temp.path), temp.path);
+    fs::create_dir(temp.path.join("Larp")).unwrap();
+    assert_eq!(updater::archive_root(&temp.path), temp.path.join("Larp"));
+    fs::remove_dir(temp.path.join("Larp")).unwrap();
+    fs::create_dir(temp.path.join("only")).unwrap();
+    assert_eq!(updater::archive_root(&temp.path), temp.path.join("only"));
+}
+
+#[test]
+fn updater_preserved_files() {
+    let temp = temp("preserve");
+    fs::create_dir_all(temp.path.join("bin")).unwrap();
+    fs::write(temp.path.join("bin/d3d12.dll"), b"x").unwrap();
+    fs::write(temp.path.join("bin/other.dll"), b"x").unwrap();
+    fs::write(temp.path.join("options.ini"), b"x").unwrap();
+    let found = updater::collect_preserved(
+        &temp.path,
+        &["bin/d3d12.dll".to_string(), "*.ini".to_string()],
+    );
+    let mut names: Vec<String> = found
+        .iter()
+        .map(|(relative, _)| relative.to_string_lossy().replace('\\', "/"))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["bin/d3d12.dll", "options.ini"]);
+}
+
+#[test]
+fn update_comparison() {
+    assert!(updater::should_update("", "v1"));
+    assert!(!updater::should_update("v1", "v1"));
+    assert!(updater::should_update("v1", "v2"));
+    assert!(!updater::should_update("v1", ""));
+}
+
+#[test]
+fn core_loads_registry_and_shared_saves() {
+    let temp = temp("core");
+    let legacy = temp.path.join("legacy");
+    fs::create_dir_all(legacy.join("7952987A").join("saves")).unwrap();
+    fs::write(legacy.join("7952987A/saves/profile.bin"), b"save").unwrap();
+
+    let core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        vec![legacy],
+        false,
+    );
+    assert_eq!(core.builds.len(), 3);
+    assert_eq!(core.settings.current_build, "larp");
+    assert!(core
+        .saves_dir()
+        .join("7952987A/saves/profile.bin")
+        .is_file());
+    assert!(core.settings.migrated);
+    assert!(core.settings_path().is_file());
+}
+
+#[test]
+fn core_builds_environment_for_each_build() {
+    let temp = temp("core-env");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    core.settings.game_path = "/games/GTAVI/".to_string();
+    for build in &core.builds {
+        let env = core.environment(build);
+        assert_eq!(
+            env["LARP_LINUX_DATA"],
+            temp.path.join("data/saves").to_string_lossy()
+        );
+        assert!(env["LARP_LINUX_LOG"].ends_with(&format!("logs/{}.log", build.id)));
+        assert!(env.contains_key("LARP_GAME_EXE"));
+    }
+}
+
+#[test]
+fn ui_lays_out_without_a_window() {
+    let temp = temp("ui");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    let ctx = egui::Context::default();
+    let mut state = ui::UiState::new(&ctx);
+    state.meta = Some(ui::BuildMeta {
+        version: "v1.3.0".to_string(),
+        path: "/tmp/build".to_string(),
+        run_missing: false,
+        supports_install: false,
+        has_update: true,
+    });
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(940.0, 860.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+
+    state.splash = true;
+    state.splash_started = Some(std::time::Instant::now());
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.splash = false;
+
+    state.restore_entries = saves::list(&core.backups_dir);
+    state.restore_open = true;
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.restore_open = false;
+
+    state.pending_update = Some(updater::UpdateInfo {
+        build_id: "larp".to_string(),
+        build_name: "LARP".to_string(),
+        tag: "v1.3.1".to_string(),
+        installed: "v1.3.0".to_string(),
+        asset_name: "Larp-v1.3.1-linux-UPDATE.zip".to_string(),
+        asset_size: 1234,
+        asset_url: "https://example.invalid".to_string(),
+    });
+    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+
+    assert_eq!(state.status, "Ready");
+}
+
+#[test]
+fn ui_alerts_render() {
+    let temp = temp("ui-alert");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    let ctx = egui::Context::default();
+    let mut state = ui::UiState::new(&ctx);
+    state.alert = Some(ui::Alert {
+        title: "Test".to_string(),
+        text: "Something happened".to_string(),
+    });
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(940.0, 860.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+    assert!(state.alert.is_some());
+}
