@@ -1,0 +1,152 @@
+# VI Launcher
+
+One PySide6 launcher for every Linux build of the Xbox Series compatibility
+layer in use here: LARP, LARP-AMD, VODKA, and any fork added later. Settings,
+options, update sources and preserved files live in the build registry, so a
+new build is a JSON entry, not a code change.
+
+Save files live in one directory shared by every build, with a timestamped
+backup taken before each launch.
+
+## Layout
+
+```
+~/Documents/GitHub/VI-Launcher/
+  vi_launcher.py            GUI and all non-build-specific logic
+  builds.default.json       build registry (shipped)
+  discord-rpc.py            zero-dependency Discord Rich Presence
+  splash.png, launcher-bg.jpg, icon.png
+  install.sh                settings seed, icon and menu entry
+  tests/test_vi_launcher.py offline unit tests
+
+~/.config/vi-launcher/
+  settings.json             game path, saves path, per-build settings and options
+  builds.json               optional registry overrides and extra builds
+
+~/.local/share/vi-launcher/
+  saves/                    the shared LARP_LINUX_DATA for every build
+  backups/                  timestamps included in the file name
+  logs/<build>.log          LARP_LINUX_LOG per build
+```
+
+Build folders stay where they are (`~/Downloads/Compressed/Larp`,
+`Larp-amd`, `Vodka` by default). The launcher never copies the layer itself,
+only its own small state.
+
+## Install
+
+```bash
+cd ~/Documents/GitHub/VI-Launcher
+./install.sh
+```
+
+That seeds `~/.config/vi-launcher/settings.json` from
+`~/.config/larp/linux.env` when it exists, installs the icon and writes
+`~/.local/share/applications/vi-launcher.desktop`. It also removes the old
+`larp.desktop`, `larp-amd.desktop` and `vodka.desktop` entries that pointed at
+the per-build launchers.
+
+Run the tests with:
+
+```bash
+python3 tests/test_vi_launcher.py
+```
+
+## How a build is launched
+
+For the selected build the launcher:
+
+1. resolves the build folder and `linux/run.sh` from the registry and settings;
+2. sets `LARP_LINUX_DATA` to the shared saves directory, `WINEPREFIX` to the
+   build's prefix, `LARP_LINUX_LOG` to `~/.local/share/vi-launcher/logs/<id>.log`
+   and then the registry's fixed env and the GUI options;
+3. backs up the shared saves;
+4. runs `linux/run.sh <game> -- <args>` and streams the output;
+5. closes the splash when the first present appears, or on exit.
+
+Anything build-specific (Proton runner selection, CLI flags, env options) is
+described by the registry entry. Options with type `arg-combo` become CLI
+arguments after `--`; `env-combo`, `env-check`, `env-dir`, `env-text` become
+environment variables.
+
+## The registry
+
+`builds.default.json` ships with the three builds. Fields per build:
+
+| field | meaning |
+| --- | --- |
+| `path` | build folder, `~` allowed |
+| `linux_dir` | folder holding `run.sh` and `setup.sh`, usually `linux` |
+| `prefix_default` | default `WINEPREFIX` for this build |
+| `env` | fixed environment for this build (for example an AMD GPU hint) |
+| `options` | GUI schema: `arg-combo`, `env-combo`, `env-check`, `env-dir`, `env-text` |
+| `runner_env` / `runners` | optional Proton or Wine selector (VODKA uses `VODKA_RUNNER`) |
+| `version` | `file` plus `regex` used to show the installed version |
+| `update` | `repo`, `asset_glob`, `preserve` globs, `clear_cache` folders |
+
+Overrides and new builds go in `~/.config/vi-launcher/builds.json`:
+
+```json
+{
+  "builds": {
+    "vodka": {"path": "/mnt/games/Vodka"},
+    "vodka-nightly": {
+      "id": "vodka-nightly",
+      "name": "VODKA nightly",
+      "order": 40,
+      "path": "/mnt/games/Vodka-nightly",
+      "linux_dir": "linux",
+      "prefix_default": "~/.local/share/vodka-nightly/proton",
+      "options": [
+        {"key": "--console", "label": "Console", "type": "arg-combo",
+         "values": ["series-x", "series-s"], "default": "series-x"},
+        {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo",
+         "values": ["60", "40", "30"], "default": "60"}
+      ],
+      "update": {"repo": "owner/fork", "asset_glob": "*-linux-UPDATE.zip",
+                 "preserve": ["bin/d3d12.dll"], "clear_cache": []},
+      "version": {"file": "BUILD.txt", "regex": "v\\d+\\.\\d+\\.\\d+"}
+    }
+  }
+}
+```
+
+The `Add Build...` button does the same thing for a fork that uses `larp.exe`
+or `vodka.exe`: it picks the matching schema, asks for a display name and
+writes the overlay entry.
+
+## Saves and backups
+
+Every build is pointed at `~/.local/share/vi-launcher/saves`, so a save made in
+LARP is the same file VODKA reads. On first start the launcher copies saves
+from `~/.local/share/larp/data` and `~/.local/share/vodka/data` into it and
+leaves the old folders untouched.
+
+Before each launch the saves are archived to
+`~/.local/share/vi-launcher/backups/<build>-YYYYmmdd-HHMMSS.tar.gz`. The last
+15 are kept (`backup_keep` in settings). `Restore...` lists them, takes a
+pre-restore backup and unpacks the chosen one. `Backup Now` does the same
+without launching.
+
+Keep saves out of the build folders: the layer refuses a data directory inside
+a checkout because of `.larp-root`.
+
+## Updates
+
+`Update Build` asks the build's GitHub repository for the newest release that
+carries an asset matching `asset_glob` (stable releases first, prereleases as
+a fallback), compares it with the installed version and, on confirmation,
+downloads the zip, extracts it, merges it over the build folder and restores
+the files matching `preserve`. `clear_cache` folders are emptied when an update
+is installed. The installed tag is stored in settings, so a second check says
+"already up to date".
+
+## Notes
+
+- Only one instance runs at a time (`launcher.lock`), and Stop sends SIGTERM to
+  the whole Proton process group.
+- Discord Rich Presence uses `discord-rpc.py` with the client id inside that
+  file. It starts with the toggle and stops when the launcher closes.
+- The launcher does not ship game files, layer binaries or SDK DLLs. Install
+  the Microsoft shader compiler from the build's own `setup.sh
+  --install-compiler` button when the build supports it.
