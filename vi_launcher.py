@@ -459,6 +459,7 @@ class ViLauncher(QMainWindow):
     status_signal = Signal(str)
     splash_close_signal = Signal()
     update_ready_signal = Signal(str, str, object)
+    call_signal = Signal(object)
 
     def __init__(self, auto_launch: bool = False) -> None:
         super().__init__()
@@ -481,6 +482,7 @@ class ViLauncher(QMainWindow):
         self.status_signal.connect(self._set_status)
         self.splash_close_signal.connect(self._close_splash)
         self.update_ready_signal.connect(self._confirm_update)
+        self.call_signal.connect(self._run_on_main)
 
         self._ensure_dirs()
         self._migrate_once()
@@ -997,6 +999,17 @@ class ViLauncher(QMainWindow):
         self.stop_btn.setEnabled(running)
         self.build_cb.setEnabled(not running)
 
+    def _on_run_finished(self) -> None:
+        self._set_running(False)
+        self._refresh_saves_info()
+
+    def _run_on_main(self, fn) -> None:
+        """Run a callable in the GUI thread; worker threads have no event loop."""
+        try:
+            fn()
+        except Exception as exc:
+            self._append_log(f"[launcher] UI callback failed: {exc}")
+
     def _show_splash(self) -> None:
         self._close_splash()
         if not SPLASH_PATH.is_file():
@@ -1053,9 +1066,8 @@ class ViLauncher(QMainWindow):
             finally:
                 self.proc = None
                 self.splash_close_signal.emit()
-                QTimer.singleShot(0, lambda: self._set_running(False))
                 self.status_signal.emit(f"Exited with code {rc}")
-                QTimer.singleShot(0, self._refresh_saves_info)
+                self.call_signal.emit(self._on_run_finished)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1295,13 +1307,13 @@ class ViLauncher(QMainWindow):
                 if not should_update(current, tag):
                     self.log_signal.emit(f"[updater] Already up to date ({tag})")
                     self.status_signal.emit(f"Already up to date ({tag})")
-                    QTimer.singleShot(0, lambda: self.update_btn.setEnabled(True))
+                    self.call_signal.emit(lambda: self.update_btn.setEnabled(True))
                     return
                 self.update_ready_signal.emit(build_id, tag, asset)
             except Exception as exc:
                 self.log_signal.emit(f"[updater] Check failed: {exc}")
                 self.status_signal.emit("Update check failed")
-                QTimer.singleShot(0, lambda: self.update_btn.setEnabled(True))
+                self.call_signal.emit(lambda: self.update_btn.setEnabled(True))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1380,8 +1392,6 @@ class ViLauncher(QMainWindow):
                             else:
                                 child.unlink(missing_ok=True)
 
-                values["installed_tag"] = tag
-                QTimer.singleShot(0, self.save_settings)
                 self.log_signal.emit(f"[updater] Updated {build['id']} to {tag}")
                 ok = True
             except Exception as exc:
@@ -1390,13 +1400,19 @@ class ViLauncher(QMainWindow):
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 if ok:
                     self.status_signal.emit(f"Updated to {tag}")
-                    QTimer.singleShot(0, lambda: QMessageBox.information(self, "Update complete", f"Updated to {tag}"))
-                    QTimer.singleShot(0, lambda: self._load_build(build["id"]))
+                    self.call_signal.emit(lambda: self._after_update(build["id"], tag))
                 else:
                     self.status_signal.emit("Update failed")
-                QTimer.singleShot(0, lambda: self.update_btn.setEnabled(True))
+                    self.call_signal.emit(lambda: self.update_btn.setEnabled(True))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _after_update(self, build_id: str, tag: str) -> None:
+        self._values_for(build_id)["installed_tag"] = tag
+        self.save_settings()
+        self._load_build(build_id)
+        self.update_btn.setEnabled(True)
+        QMessageBox.information(self, "Update complete", f"Updated to {tag}")
 
     # -- add build -----------------------------------------------------------
 
