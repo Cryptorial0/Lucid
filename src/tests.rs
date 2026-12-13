@@ -529,8 +529,20 @@ fn ui_lays_out_without_a_window() {
 }
 
 #[test]
-fn ui_alerts_render() {
-    let temp = temp("ui-alert");
+fn prune_with_fewer_backups_than_keep_does_not_panic() {
+    let temp = temp("prune-few");
+    let saves = temp.path.join("saves");
+    let backups = temp.path.join("backups");
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(saves.join("file.bin"), b"x").unwrap();
+    saves::snapshot(&saves, &backups, "larp").unwrap();
+    assert!(saves::prune(&backups, 15).is_empty());
+    assert_eq!(saves::list(&backups).len(), 1);
+    assert!(saves::prune(&backups, 0).is_empty());
+}
+
+#[test]
+fn ui_alerts_render() {    let temp = temp("ui-alert");
     let mut core = Core::open(
         temp.path.join("config"),
         temp.path.join("data"),
@@ -552,4 +564,58 @@ fn ui_alerts_render() {
     };
     let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
     assert!(state.alert.is_some());
+}
+
+/// Exercises the exact Play path (backup, env, spawn, supervisor) with the
+/// wrapper's own `--dry-run`, which loads the title and stops after import
+/// binding. No gameplay is started. Skipped when the build or game is missing.
+#[test]
+fn play_path_dry_run_does_not_crash() {
+    let temp = util::TempDir::new("test-play");
+    let core = crate::Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    let Some(build) = core
+        .builds
+        .iter()
+        .find(|build| build.id == "vodka")
+        .cloned()
+    else {
+        eprintln!("vodka build missing; skipping");
+        return;
+    };
+    let run_sh = model::build_linux_dir(&build, &core.values(&build.id)).join("run.sh");
+    let game = "/mnt/KingstonSSD/Games/GTAVI/";
+    if !run_sh.is_file() || !std::path::Path::new(game).is_dir() {
+        eprintln!("run.sh or game folder missing; skipping");
+        return;
+    }
+
+    let mut core = core;
+    core.settings.game_path = game.to_string();
+    let env = core.environment(&build);
+    let mut cmd = core.command(&build);
+    cmd.insert(1, "--dry-run".to_string());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = egui::Context::default();
+    let pid = std::sync::Arc::new(std::sync::Mutex::new(None));
+    crate::spawn_run(cmd, env, false, tx, ctx, pid).expect("spawn_run failed");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(crate::Event::RunFinished(code)) => {
+                eprintln!("dry-run finished with code {code:?}");
+                return;
+            }
+            Ok(crate::Event::Log(line)) => eprintln!("[dry-run] {line}"),
+            Ok(_) => {}
+            Err(_) => panic!("timed out waiting for dry-run to finish"),
+        }
+    }
+    panic!("dry-run did not finish within 180s");
 }

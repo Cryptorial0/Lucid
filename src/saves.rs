@@ -159,6 +159,9 @@ pub fn prune(backups_dir: &Path, keep: usize) -> Vec<PathBuf> {
         return Vec::new();
     }
     let mut entries = list(backups_dir);
+    if entries.len() <= keep {
+        return Vec::new();
+    }
     let mut removed = Vec::new();
     for entry in entries.drain(keep..) {
         if fs::remove_file(&entry.path).is_ok() {
