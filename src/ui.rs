@@ -97,6 +97,8 @@ pub struct UiState {
     pub drpc_stop: Option<Arc<AtomicBool>>,
     pub drpc_active: bool,
     pub pending_launch: bool,
+    pub sidebar_collapsed: bool,
+    pub show_settings: bool,
 }
 
 impl UiState {
@@ -124,6 +126,8 @@ impl UiState {
             drpc_stop: None,
             drpc_active: false,
             pending_launch: false,
+            sidebar_collapsed: false,
+            show_settings: false,
         }
     }
 
@@ -204,12 +208,31 @@ fn detect_protons() -> Vec<String> {
 }
 
 pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
+    if state.splash {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            paint_background(ui, state);
+            draw_splash(ui, state);
+        });
+        draw_alert(ctx, state);
+        return;
+    }
+
+    egui::TopBottomPanel::top("top-bar").show(ctx, |ui| {
+        draw_top_bar(ui, state);
+    });
+
+    if !state.sidebar_collapsed {
+        egui::SidePanel::left("sidebar")
+            .resizable(true)
+            .default_width(170.0)
+            .width_range(130.0..=280.0)
+            .show(ctx, |ui| {
+                draw_sidebar(ui, core, state);
+            });
+    }
+
     egui::CentralPanel::default().show(ctx, |ui| {
         paint_background(ui, state);
-        if state.splash {
-            draw_splash(ui, state);
-            return;
-        }
 
         let reserved = 200.0;
         let form_height = (ui.available_height() - reserved).max(220.0);
@@ -218,7 +241,11 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
             .max_height(form_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                draw_form(ui, core, state);
+                if state.show_settings {
+                    draw_settings(ui, core, state);
+                } else {
+                    draw_form(ui, core, state);
+                }
             });
 
         ui.add_space(6.0);
@@ -229,6 +256,98 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
     draw_update(ctx, state);
     draw_restore(ctx, core, state);
     draw_add_build(ctx, state);
+}
+
+fn draw_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
+    ui.horizontal(|ui| {
+        let toggle_label = if state.sidebar_collapsed {
+            "Show Sidebar"
+        } else {
+            "Hide Sidebar"
+        };
+        if ui.button(toggle_label).clicked() {
+            state.sidebar_collapsed = !state.sidebar_collapsed;
+        }
+        ui.label(RichText::new("VI Launcher").strong());
+    });
+}
+
+fn draw_sidebar(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
+    ui.add_space(4.0);
+    ui.label(RichText::new("Builds").strong());
+    ui.add_space(4.0);
+
+    let current = core.settings.current_build.clone();
+    for build in &core.builds {
+        let selected = build.id == current;
+        let response = ui.selectable_label(selected, &build.name);
+        if response.clicked() && !selected {
+            state.actions.push(Action::SwitchBuild(build.id.clone()));
+        }
+    }
+
+    ui.add_space(6.0);
+    if ui.button("Add Build...").clicked() {
+        state.actions.push(Action::AddBuildStart);
+    }
+
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+        ui.separator();
+        let selected = state.show_settings;
+        if ui.selectable_label(selected, "Settings").clicked() {
+            state.show_settings = !state.show_settings;
+        }
+    });
+}
+
+fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
+    ui.label(RichText::new("Settings").strong());
+    ui.add_space(6.0);
+
+    let mut mangohud = core.settings.mangohud;
+    let mut mangohud_config = core.settings.mangohud_config.clone();
+    let mut drpc = core.settings.drpc;
+    let mut backup_keep = core.settings.backup_keep;
+    let mut backup_before = core.settings.backup_before_launch;
+
+    section(ui, "Overlay", |ui| {
+        ui.checkbox(&mut mangohud, "MangoHud");
+        ui.horizontal(|ui| {
+            ui.label("Config:");
+            let width = (ui.available_width() - 10.0).max(200.0);
+            ui.add_sized(
+                [width, 22.0],
+                TextEdit::singleline(&mut mangohud_config).hint_text("fps,frametime"),
+            );
+        });
+    });
+
+    ui.add_space(8.0);
+    section(ui, "Save files", |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Keep backups:");
+            ui.add(egui::DragValue::new(&mut backup_keep).range(1..=200));
+        });
+        ui.checkbox(&mut backup_before, "Backup before launch");
+    });
+
+    ui.add_space(8.0);
+    section(ui, "Integration", |ui| {
+        if ui.checkbox(&mut drpc, "Discord Rich Presence").changed() {
+            state.actions.push(Action::DrpcToggled(drpc));
+        }
+    });
+
+    ui.add_space(10.0);
+    if ui.button("Save Settings").clicked() {
+        state.actions.push(Action::Save);
+    }
+
+    core.settings.mangohud = mangohud;
+    core.settings.mangohud_config = mangohud_config;
+    core.settings.backup_keep = backup_keep;
+    core.settings.backup_before_launch = backup_before;
+    core.settings.drpc = drpc;
 }
 
 fn paint_background(ui: &mut egui::Ui, state: &UiState) {
@@ -328,30 +447,11 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let build_id = build.id.clone();
     let mut game_path = core.settings.game_path.clone();
     let mut saves_path = core.settings.saves_dir.clone();
-    let mut drpc = core.settings.drpc;
-    let mut current = core.settings.current_build.clone();
     let meta = state.meta.clone();
     let protons = state.protons.clone();
 
     ui.horizontal(|ui| {
-        ui.label("Build:");
-        let display = core
-            .builds
-            .iter()
-            .find(|candidate| candidate.id == current)
-            .map(|candidate| candidate.name.clone())
-            .unwrap_or_else(|| current.clone());
-        egui::ComboBox::from_id_salt("build-select")
-            .width(170.0)
-            .selected_text(display)
-            .show_ui(ui, |ui| {
-                for candidate in &core.builds {
-                    ui.selectable_value(&mut current, candidate.id.clone(), &candidate.name);
-                }
-            });
-        if current != core.settings.current_build {
-            state.actions.push(Action::SwitchBuild(current.clone()));
-        }
+        ui.label(RichText::new(&build.name).strong());
 
         if let Some(meta) = &meta {
             let color = if meta.run_missing {
@@ -359,12 +459,11 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             } else {
                 Color32::from_rgb(190, 190, 202)
             };
-            let mut text = build.id.clone();
+            let mut text = String::new();
             if !meta.version.is_empty() {
-                text.push_str("  |  ");
                 text.push_str(&meta.version);
+                text.push_str("  |  ");
             }
-            text.push_str("  |  ");
             text.push_str(&meta.path);
             if meta.run_missing {
                 text.push_str("  |  run.sh missing");
@@ -374,9 +473,6 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
 
         if ui.button("Open Folder").clicked() {
             state.actions.push(Action::OpenBuild);
-        }
-        if ui.button("Add Build...").clicked() {
-            state.actions.push(Action::AddBuildStart);
         }
     });
 
@@ -609,14 +705,10 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         if ui.button("Clear Log").clicked() {
             state.log.clear();
         }
-        if ui.checkbox(&mut drpc, "Discord Rich Presence").changed() {
-            state.actions.push(Action::DrpcToggled(drpc));
-        }
     });
 
     core.settings.game_path = game_path;
     core.settings.saves_dir = saves_path;
-    core.settings.drpc = drpc;
 }
 
 fn draw_option(

@@ -103,6 +103,7 @@ pub struct Build {
     pub path: String,
     pub linux_dir: String,
     pub exe_hint: String,
+    pub env_prefix: String,
     pub prefix_default: String,
     pub env: BTreeMap<String, String>,
     pub options: Vec<BuildOption>,
@@ -121,6 +122,7 @@ impl Default for Build {
             path: String::new(),
             linux_dir: "linux".to_string(),
             exe_hint: String::new(),
+            env_prefix: "LARP".to_string(),
             prefix_default: String::new(),
             env: BTreeMap::new(),
             options: Vec::new(),
@@ -128,6 +130,19 @@ impl Default for Build {
             runners: Vec::new(),
             update: UpdateSpec::default(),
             version: VersionSpec::default(),
+        }
+    }
+}
+
+impl Build {
+    /// The environment prefix this fork uses for its data, game and log
+    /// variables (`LARP_*` for larp and its forks, `KOVAK_*` for Kovak).
+    pub fn env_prefix(&self) -> &str {
+        let prefix = self.env_prefix.trim();
+        if prefix.is_empty() {
+            "LARP"
+        } else {
+            prefix
         }
     }
 }
@@ -202,6 +217,8 @@ pub struct Settings {
     pub hide_legacy_builds: Vec<String>,
     pub builds: BTreeMap<String, BuildValues>,
     pub drpc: bool,
+    pub mangohud: bool,
+    pub mangohud_config: String,
 }
 
 impl Default for Settings {
@@ -220,6 +237,8 @@ impl Default for Settings {
             hide_legacy_builds: Vec::new(),
             builds: BTreeMap::new(),
             drpc: false,
+            mangohud: true,
+            mangohud_config: "fps,frametime".to_string(),
         }
     }
 }
@@ -426,12 +445,15 @@ pub fn build_environment(
     }
 
     env.insert(
-        "LARP_LINUX_DATA".to_string(),
+        format!("{}_LINUX_DATA", build.env_prefix()),
         saves_dir.to_string_lossy().into_owned(),
     );
-    env.insert("LARP_GAME_EXE".to_string(), game_path.to_string());
     env.insert(
-        "LARP_LINUX_LOG".to_string(),
+        format!("{}_GAME_EXE", build.env_prefix()),
+        game_path.to_string(),
+    );
+    env.insert(
+        format!("{}_LINUX_LOG", build.env_prefix()),
         log_path.to_string_lossy().into_owned(),
     );
     if !prefix.trim().is_empty() {

@@ -134,6 +134,24 @@ impl Core {
             settings.saves_dir = default_saves.to_string_lossy().into_owned();
         }
 
+        // One-time migration: MangoHud config was seeded into larp's extra_env.
+        // Move it to the global setting so the sidebar Settings tab owns it.
+        if let Some(larp) = settings.builds.get_mut("larp") {
+            let parsed = model::parse_env_text(&larp.extra_env);
+            if let Some(config) = parsed.get("MANGOHUD_CONFIG") {
+                if !config.trim().is_empty() {
+                    settings.mangohud_config = config.trim().to_string();
+                }
+            }
+            let filtered: Vec<String> = larp
+                .extra_env
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("MANGOHUD_CONFIG="))
+                .map(|line| line.to_string())
+                .collect();
+            larp.extra_env = filtered.join("\n");
+        }
+
         let saves_dir = model::expand(&settings.saves_dir);
         let _ = fs::create_dir_all(&saves_dir);
         if !settings.migrated {
@@ -225,7 +243,7 @@ impl Core {
         } else {
             values.prefix.clone()
         };
-        model::build_environment(
+        let mut env = model::build_environment(
             build,
             &values,
             &self.settings.game_path,
@@ -233,7 +251,15 @@ impl Core {
             &values.proton,
             &self.saves_dir(),
             &self.log_dir.join(format!("{}.log", build.id)),
-        )
+        );
+        if self.settings.mangohud {
+            env.insert("MANGOHUD".to_string(), "1".to_string());
+            let config = self.settings.mangohud_config.trim();
+            if !config.is_empty() {
+                env.insert("MANGOHUD_CONFIG".to_string(), config.to_string());
+            }
+        }
+        env
     }
 
     pub fn reload_registry(&mut self) -> Vec<String> {
@@ -307,10 +333,12 @@ fn seed_from_legacy() -> Settings {
         .map(|value| value == "1")
         .unwrap_or(false)
     {
-        options.insert("MANGOHUD".to_string(), Value::Bool(true));
+        settings.mangohud = true;
     }
     if let Some(value) = env.get("MANGOHUD_CONFIG") {
-        values.extra_env = format!("MANGOHUD_CONFIG={value}");
+        if !value.trim().is_empty() {
+            settings.mangohud_config = value.clone();
+        }
     }
     if !options.is_empty() {
         values.options = options;
@@ -1260,6 +1288,9 @@ fn detect_template(path: &Path) -> String {
         .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
         .filter(|name| name.ends_with(".exe"))
         .collect();
+    if names.iter().any(|name| name.contains("kovak")) {
+        return "kovak".to_string();
+    }
     if names.iter().any(|name| name.contains("vodka")) {
         return "vodka".to_string();
     }

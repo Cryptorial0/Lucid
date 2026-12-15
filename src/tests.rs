@@ -88,7 +88,7 @@ fn registry_merges_overlay_and_adds_builds() {
         .iter()
         .map(|build| build.id.as_str())
         .collect();
-    assert_eq!(ids, ["larp", "larp-amd", "vodka", "extra"]);
+    assert_eq!(ids, ["larp", "larp-amd", "vodka", "extra", "kovak"]);
     assert_eq!(
         registry
             .builds
@@ -114,7 +114,7 @@ fn registry_merges_overlay_and_adds_builds() {
 fn default_registry_is_valid() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
-    assert_eq!(registry.builds.len(), 3);
+    assert_eq!(registry.builds.len(), 4);
     for build in &registry.builds {
         assert!(!build.path.is_empty());
         assert!(!build.linux_dir.is_empty());
@@ -446,7 +446,7 @@ fn core_loads_registry_and_shared_saves() {
         vec![legacy],
         false,
     );
-    assert_eq!(core.builds.len(), 3);
+    assert_eq!(core.builds.len(), 4);
     assert_eq!(core.settings.current_build, "larp");
     assert!(core
         .saves_dir()
@@ -468,13 +468,40 @@ fn core_builds_environment_for_each_build() {
     core.settings.game_path = "/games/GTAVI/".to_string();
     for build in &core.builds {
         let env = core.environment(build);
+        let prefix = build.env_prefix();
         assert_eq!(
-            env["LARP_LINUX_DATA"],
+            env[&format!("{prefix}_LINUX_DATA")],
             temp.path.join("data/saves").to_string_lossy()
         );
-        assert!(env["LARP_LINUX_LOG"].ends_with(&format!("logs/{}.log", build.id)));
-        assert!(env.contains_key("LARP_GAME_EXE"));
+        assert!(env[&format!("{prefix}_LINUX_LOG")].ends_with(&format!("logs/{}.log", build.id)));
+        assert!(env.contains_key(&format!("{prefix}_GAME_EXE")));
     }
+}
+
+#[test]
+fn kovak_uses_kovak_environment() {
+    let temp = temp("kovak-env");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    core.settings.game_path = "/games/GTAVI/".to_string();
+    let kovak = core
+        .builds
+        .iter()
+        .find(|build| build.id == "kovak")
+        .unwrap();
+    assert_eq!(kovak.env_prefix(), "KOVAK");
+    assert_eq!(kovak.runner_env.as_deref(), Some("KOVAK_RUNNER"));
+    let env = core.environment(kovak);
+    assert_eq!(
+        env["KOVAK_LINUX_DATA"],
+        temp.path.join("data/saves").to_string_lossy()
+    );
+    assert!(env.contains_key("KOVAK_GAME_EXE"));
+    assert!(!env.contains_key("LARP_LINUX_DATA"));
 }
 
 #[test]
@@ -529,6 +556,32 @@ fn ui_lays_out_without_a_window() {
 }
 
 #[test]
+fn ui_settings_tab_renders() {
+    let temp = temp("ui-settings");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    let ctx = egui::Context::default();
+    let mut state = ui::UiState::new(&ctx);
+    state.show_settings = true;
+    state.sidebar_collapsed = false;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(940.0, 860.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+
+    state.sidebar_collapsed = true;
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+}
+
+#[test]
 fn prune_with_fewer_backups_than_keep_does_not_panic() {
     let temp = temp("prune-few");
     let saves = temp.path.join("saves");
@@ -542,7 +595,8 @@ fn prune_with_fewer_backups_than_keep_does_not_panic() {
 }
 
 #[test]
-fn ui_alerts_render() {    let temp = temp("ui-alert");
+fn ui_alerts_render() {
+    let temp = temp("ui-alert");
     let mut core = Core::open(
         temp.path.join("config"),
         temp.path.join("data"),

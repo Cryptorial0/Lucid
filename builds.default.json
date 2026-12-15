@@ -21,8 +21,7 @@
         {"key": "LARP_FRAME_GENERATION", "label": "Frame generation", "type": "env-combo", "values": ["", "2x", "3x", "4x"], "default": ""},
         {"key": "LARP_DISPLAY_MODE", "label": "Borderless fullscreen", "type": "env-check", "on": "borderless", "off": "", "default": true},
         {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "on": "0", "off": "", "default": true},
-        {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false},
-        {"key": "MANGOHUD", "label": "MangoHud", "type": "env-check", "on": "1", "off": "", "default": true}
+        {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false}
       ],
       "update": {
         "repo": "gamingwithhomie/larp",
@@ -52,8 +51,7 @@
         {"key": "LARP_DISPLAY_MODE", "label": "Borderless fullscreen", "type": "env-check", "on": "borderless", "off": "", "default": true},
         {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "on": "0", "off": "", "default": true},
         {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false},
-        {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""},
-        {"key": "MANGOHUD", "label": "MangoHud", "type": "env-check", "on": "1", "off": "", "default": true}
+        {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
       ],
       "update": {
         "repo": "iceboerg00/larp-amd",
@@ -83,8 +81,7 @@
         {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "on": "0", "off": "", "default": true},
         {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false},
         {"key": "LARP_AMD_GLASS_PREPASS", "label": "AMD glass prepass", "type": "env-check", "on": "", "off": "0", "default": true},
-        {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""},
-        {"key": "MANGOHUD", "label": "MangoHud", "type": "env-check", "on": "1", "off": "", "default": true}
+        {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
       ],
       "update": {
         "repo": "skuza-oss/vodka",
@@ -93,6 +90,30 @@
         "clear_cache": ["~/.cache/vodka"]
       },
       "version": {"file": ".vodka-version", "regex": "v\\d+\\.\\d+\\.\\d+"}
+    },
+    "kovak": {
+      "id": "kovak",
+      "name": "Kovak",
+      "order": 40,
+      "path": "~/Downloads/Compressed/Kovak",
+      "linux_dir": "linux",
+      "exe_hint": "kovak.exe",
+      "env_prefix": "KOVAK",
+      "runner_env": "KOVAK_RUNNER",
+      "runners": ["proton", "wine"],
+      "prefix_default": "~/.local/share/kovak/proton",
+      "env": {},
+      "options": [
+        {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-s"},
+        {"key": "KOVAK_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["60", "40", "30", "120", "0"], "default": "60"},
+        {"key": "KOVAK_RESOLUTION", "label": "Resolution", "type": "env-text", "default": ""},
+        {"key": "KOVAK_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""},
+        {"key": "KOVAK_ULTRAWIDE", "label": "Ultrawide", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "KOVAK_AMD_GLASS_PREPASS", "label": "AMD glass prepass", "type": "env-check", "on": "", "off": "0", "default": true},
+        {"key": "KOVAK_LOOP_SHAPE", "label": "Loop shape (troubleshoot)", "type": "env-check", "on": "1", "off": "", "default": false}
+      ],
+      "update": {},
+      "version": {"file": "", "regex": ""}
     }
   }
 }
