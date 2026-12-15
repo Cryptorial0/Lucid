@@ -75,7 +75,7 @@
       "options": [
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-x"},
         {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["60", "40", "30", "120", "0"], "default": "60"},
-        {"key": "LARP_RESOLUTION", "label": "Resolution", "type": "env-text", "default": ""},
+        {"key": "LARP_RESOLUTION", "label": "Resolution", "type": "env-combo", "values": ["", "3840x2160", "2560x1440", "1920x1080", "1664x936", "1280x720"], "default": ""},
         {"key": "LARP_UPSCALER", "label": "Upscaler", "type": "env-combo", "values": ["", "dlss", "fsr", "xess"], "default": ""},
         {"key": "LARP_UPSCALER_SCALE", "label": "Upscaler mode", "type": "env-combo", "values": ["", "native", "quality", "balanced", "performance"], "default": ""},
         {"key": "LARP_DISPLAY_MODE", "label": "Borderless fullscreen", "type": "env-check", "on": "borderless", "off": "", "default": true},
@@ -108,7 +108,7 @@
       "options": [
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-s"},
         {"key": "KOVAK_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["60", "40", "30", "120", "0"], "default": "60"},
-        {"key": "KOVAK_RESOLUTION", "label": "Resolution", "type": "env-text", "default": ""},
+        {"key": "KOVAK_RESOLUTION", "label": "Resolution", "type": "env-combo", "values": ["", "3840x2160", "2560x1440", "1920x1080", "1664x936", "1280x720"], "default": ""},
         {"key": "KOVAK_RT", "label": "Ray tracing", "type": "env-combo", "values": ["", "hardware", "off"], "default": ""},
         {"key": "KOVAK_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""},
         {"key": "KOVAK_ULTRAWIDE", "label": "Ultrawide", "type": "env-check", "on": "1", "off": "", "default": false},
