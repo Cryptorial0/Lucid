@@ -40,6 +40,18 @@ pub struct AddBuildDraft {
     pub path: PathBuf,
     pub name: String,
     pub template: String,
+    pub github_url: String,
+}
+
+impl AddBuildDraft {
+    pub fn empty() -> Self {
+        Self {
+            path: PathBuf::new(),
+            name: String::new(),
+            template: String::new(),
+            github_url: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +78,8 @@ pub enum Action {
     BrowseOption(String),
     DrpcToggled(bool),
     AddBuildStart,
+    AddBuildPickFolder,
+    AddFromGithub(String),
     AddBuildConfirm {
         path: PathBuf,
         name: String,
@@ -998,27 +1012,65 @@ fn draw_add_build(ctx: &egui::Context, state: &mut UiState) {
     };
     let mut confirm = false;
     let mut cancel = false;
+    let mut pick_folder = false;
+    let mut fetch_github: Option<String> = None;
+    let has_path = !draft.path.as_os_str().is_empty();
     egui::Window::new("Add build")
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.label(format!("Folder: {}", draft.path.display()));
-            ui.label(format!(
-                "Template: {}",
-                if draft.template.is_empty() {
-                    "generic"
-                } else {
-                    &draft.template
-                }
-            ));
+            ui.label("Add a launcher from a GitHub release or a local folder.");
+            ui.add_space(6.0);
+
             ui.horizontal(|ui| {
-                ui.label("Display name:");
-                ui.text_edit_singleline(&mut draft.name);
+                ui.label("GitHub:");
+                ui.add_sized(
+                    [280.0, 22.0],
+                    TextEdit::singleline(&mut draft.github_url)
+                        .hint_text("https://github.com/owner/repo"),
+                );
             });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !draft.github_url.trim().is_empty(),
+                        egui::Button::new("Fetch from GitHub"),
+                    )
+                    .clicked()
+                {
+                    fetch_github = Some(draft.github_url.trim().to_string());
+                }
+                if ui.button("Choose Folder...").clicked() {
+                    pick_folder = true;
+                }
+            });
+
+            if has_path {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(format!("Folder: {}", draft.path.display()));
+                ui.label(format!(
+                    "Template: {}",
+                    if draft.template.is_empty() {
+                        "generic"
+                    } else {
+                        &draft.template
+                    }
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("Display name:");
+                    ui.text_edit_singleline(&mut draft.name);
+                });
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Add").clicked() {
+                if has_path
+                    && ui
+                        .add_enabled(!draft.name.trim().is_empty(), egui::Button::new("Add"))
+                        .clicked()
+                {
                     confirm = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -1026,6 +1078,12 @@ fn draw_add_build(ctx: &egui::Context, state: &mut UiState) {
                 }
             });
         });
+    if let Some(url) = fetch_github {
+        state.actions.push(Action::AddFromGithub(url));
+    }
+    if pick_folder {
+        state.actions.push(Action::AddBuildPickFolder);
+    }
     if confirm {
         let draft = state.add_build.take().unwrap();
         state.actions.push(Action::AddBuildConfirm {

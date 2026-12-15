@@ -51,6 +51,7 @@ pub enum Event {
     BackupDone(Result<Option<PathBuf>, String>),
     RestoreDone(Result<Option<PathBuf>, String>),
     DrpcActive(bool),
+    GithubBuild(Result<ui::AddBuildDraft, String>),
 }
 
 pub enum CheckOutcome {
@@ -578,6 +579,17 @@ impl App {
                 Event::DrpcActive(active) => {
                     self.ui.drpc_active = active;
                 }
+                Event::GithubBuild(result) => match result {
+                    Ok(draft) => {
+                        self.ui.add_build = Some(draft);
+                        self.ui.status = "Fetched build; review and confirm".to_string();
+                    }
+                    Err(err) => {
+                        self.ui.status = "GitHub fetch failed".to_string();
+                        self.ui.push_log(format!("[add] {err}"));
+                        self.show_alert("Cannot fetch build", err);
+                    }
+                },
             }
         }
     }
@@ -631,6 +643,8 @@ impl App {
                 }
             }
             Action::AddBuildStart => self.add_build_start(),
+            Action::AddBuildPickFolder => self.add_build_pick_folder(),
+            Action::AddFromGithub(url) => self.add_build_from_github(url),
             Action::AddBuildConfirm {
                 path,
                 name,
@@ -1020,6 +1034,10 @@ impl App {
     }
 
     fn add_build_start(&mut self) {
+        self.ui.add_build = Some(ui::AddBuildDraft::empty());
+    }
+
+    fn add_build_pick_folder(&mut self) {
         let Some(folder) = util::pick_folder(&model::home_dir()) else {
             return;
         };
@@ -1036,10 +1054,22 @@ impl App {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Build".to_string());
         let template = detect_template(&path);
-        self.ui.add_build = Some(ui::AddBuildDraft {
-            path,
-            name,
-            template,
+        let mut draft = ui::AddBuildDraft::empty();
+        draft.path = path;
+        draft.name = name;
+        draft.template = template;
+        self.ui.add_build = Some(draft);
+    }
+
+    fn add_build_from_github(&mut self, url: String) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.ui.status = format!("Fetching {url}...");
+        self.ui.push_log(format!("[add] Fetching build from {url}"));
+        std::thread::spawn(move || {
+            let result = github_add(&url);
+            let _ = tx.send(Event::GithubBuild(result));
+            ctx.request_repaint();
         });
     }
 
@@ -1301,6 +1331,50 @@ fn detect_template(path: &Path) -> String {
         return "larp".to_string();
     }
     String::new()
+}
+
+fn parse_github_repo(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("git@github.com:")
+        .trim_start_matches("ssh://git@github.com/");
+    let rest = rest.strip_prefix("github.com/").unwrap_or(rest);
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let mut parts = rest.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+fn github_add(url: &str) -> Result<ui::AddBuildDraft, String> {
+    let repo = parse_github_repo(url).ok_or_else(|| {
+        format!(
+            "Could not parse a GitHub owner/repo from {url}. Paste a link like \
+             https://github.com/owner/repo."
+        )
+    })?;
+    let (tag, asset) = updater::select_zip_asset(&repo)?
+        .ok_or_else(|| format!("No portable .zip release found for {repo}."))?;
+    let repo_name = repo.rsplit('/').next().unwrap_or(&repo).to_string();
+    let dest = model::home_dir()
+        .join("Downloads")
+        .join("Compressed")
+        .join(&repo_name);
+    let path = updater::download_extract(&asset.browser_download_url, &dest)?;
+    let _ = tag;
+    Ok(ui::AddBuildDraft {
+        name: repo_name,
+        template: detect_template(&path),
+        path,
+        github_url: url.to_string(),
+    })
 }
 
 fn generic_template() -> Value {

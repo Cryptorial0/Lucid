@@ -7,6 +7,35 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
+#[test]
+fn parse_github_repo_handles_urls() {
+    assert_eq!(
+        crate::parse_github_repo("https://github.com/wagnur/Project-Kovak"),
+        Some("wagnur/Project-Kovak".to_string())
+    );
+    assert_eq!(
+        crate::parse_github_repo("https://github.com/wagnur/Project-Kovak/"),
+        Some("wagnur/Project-Kovak".to_string())
+    );
+    assert_eq!(
+        crate::parse_github_repo("https://github.com/skuza-oss/vodka/releases"),
+        Some("skuza-oss/vodka".to_string())
+    );
+    assert_eq!(
+        crate::parse_github_repo("github.com/owner/repo.git"),
+        Some("owner/repo".to_string())
+    );
+    assert_eq!(
+        crate::parse_github_repo("git@github.com:owner/repo.git"),
+        Some("owner/repo".to_string())
+    );
+    assert_eq!(
+        crate::parse_github_repo("owner/repo"),
+        Some("owner/repo".to_string())
+    );
+    assert_eq!(crate::parse_github_repo("not a url"), None);
+}
+
 fn temp(tag: &str) -> util::TempDir {
     util::TempDir::new(&format!("test-{tag}"))
 }
