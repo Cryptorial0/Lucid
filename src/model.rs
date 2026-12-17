@@ -155,6 +155,8 @@ pub struct BuildOption {
     #[serde(rename = "type")]
     pub kind: String,
     pub values: Vec<String>,
+    /// Optional display names for `values`, keyed by the stored value.
+    pub value_labels: BTreeMap<String, String>,
     pub default: Value,
     pub on: String,
     pub off: String,
@@ -167,11 +169,20 @@ impl Default for BuildOption {
             label: String::new(),
             kind: "env-text".to_string(),
             values: Vec::new(),
+            value_labels: BTreeMap::new(),
             default: Value::Null,
             on: String::new(),
             off: String::new(),
         }
     }
+}
+
+pub fn option_choice_label(option: &BuildOption, value: &str) -> String {
+    option
+        .value_labels
+        .get(value)
+        .cloned()
+        .unwrap_or_else(|| value.to_string())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -481,6 +492,47 @@ pub fn build_environment(
 
     for (key, value) in parse_env_text(&values.extra_env) {
         env.insert(key, value);
+    }
+
+    // VODKA-family builds keep optional runtimes in folders beside the exe.
+    // Expose them when present so DLSS, Streamline, XeSS and MFG load without
+    // hand-editing paths; an explicit non-empty value always wins.
+    let runtime_root = build_path(build, values);
+    if !runtime_root.as_os_str().is_empty() {
+        for (var, subdir, marker, points_to_file) in [
+            (
+                "LARP_FSR_PATH",
+                "fsr",
+                "amd_fidelityfx_loader_dx12.dll",
+                false,
+            ),
+            ("LARP_DLSS_PATH", "dlss", "nvngx_dlss.dll", false),
+            (
+                "LARP_STREAMLINE_DIR",
+                "streamline",
+                "sl.interposer.dll",
+                false,
+            ),
+            ("LARP_XESS_PATH", "xess", "libxess.dll", false),
+            ("LARP_MFG_UNLOCKER", "mfg", "MFGUnlocker.dll", true),
+        ] {
+            let has_value = env
+                .get(var)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if has_value {
+                continue;
+            }
+            let folder = runtime_root.join(subdir);
+            if folder.join(marker).is_file() {
+                let target = if points_to_file {
+                    folder.join(marker)
+                } else {
+                    folder
+                };
+                env.insert(var.to_string(), target.to_string_lossy().into_owned());
+            }
+        }
     }
 
     env.retain(|_, value| !value.is_empty());

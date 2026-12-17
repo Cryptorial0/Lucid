@@ -1,8 +1,8 @@
 [package]
-name = "vi-launcher"
+name = "lucid"
 version = "1.0.0"
 edition = "2021"
-description = "One launcher for LARP, LARP-AMD, VODKA and future builds"
+description = "Lucid - one launcher for LARP, LARP-AMD, VODKA, Kovak and future builds"
 
 [dependencies]
 eframe = { version = "0.33.3", default-features = false, features = [

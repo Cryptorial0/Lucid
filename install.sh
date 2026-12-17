@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Install VI Launcher for the current user: build the Rust binary, install it
+# Install Lucid for the current user: build the Rust binary, install it
 # to ~/.local/bin, seed settings, and create a single menu entry.
 # Re-running is safe: it never overwrites settings that already exist.
+# Config/data stay under vi-launcher/ so existing saves and settings are kept.
 set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -17,12 +18,13 @@ mkdir -p -- "$config_dir" "$data_home/vi-launcher/backups" "$data_home/vi-launch
 
 # Build the Rust binary.
 if ! command -v cargo >/dev/null 2>&1; then
-    echo "cargo is required to build VI Launcher" >&2
+    echo "cargo is required to build Lucid" >&2
     exit 1
 fi
 (cd -- "$project_dir" && cargo build --release)
 
-install --mode=0755 -- "$project_dir/target/release/vi-launcher" "$bin_dir/vi-launcher"
+install --mode=0755 -- "$project_dir/target/release/lucid" "$bin_dir/lucid"
+rm -f -- "$bin_dir/vi-launcher"
 
 if [[ ! -f $settings ]]; then
     python3 - "$settings" "$saves_dir" <<'PY'
@@ -97,23 +99,25 @@ else
 fi
 
 if [[ -f $project_dir/icon.png ]]; then
-    cp -- "$project_dir/icon.png" "$data_home/icons/hicolor/256x256/apps/vi-launcher.png"
-    cp -- "$project_dir/icon.png" "$data_home/icons/vi-launcher.png"
+    cp -- "$project_dir/icon.png" "$data_home/icons/hicolor/256x256/apps/lucid.png"
+    cp -- "$project_dir/icon.png" "$data_home/icons/lucid.png"
 fi
+rm -f -- "$data_home/icons/hicolor/256x256/apps/vi-launcher.png" "$data_home/icons/vi-launcher.png"
 
-desktop=$data_home/applications/vi-launcher.desktop
+desktop=$data_home/applications/lucid.desktop
 cat > "$desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=VI Launcher
-Comment=One launcher for LARP, LARP-AMD, VODKA and future builds
-Exec=$bin_dir/vi-launcher
+Name=Lucid
+Comment=One launcher for LARP, LARP-AMD, VODKA, Kovak and future builds
+Exec=$bin_dir/lucid
 Path=$project_dir
-Icon=vi-launcher
+Icon=lucid
 Terminal=false
 Categories=Game;
 StartupNotify=true
 EOF
+rm -f -- "$data_home/applications/vi-launcher.desktop"
 
 # The per-build entries this launcher replaces.
 for old in larp larp-amd vodka; do
@@ -128,5 +132,5 @@ command -v update-desktop-database >/dev/null && update-desktop-database "$data_
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t "$data_home/icons/hicolor" >/dev/null 2>&1 || true
 command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 
-echo "Installed $bin_dir/vi-launcher"
+echo "Installed $bin_dir/lucid"
 echo "Menu entry: $desktop"

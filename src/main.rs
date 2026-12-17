@@ -33,7 +33,7 @@ use eframe::egui;
 use egui::Color32;
 use ui::{Action, Alert, BuildMeta, UiState};
 
-pub const APP_NAME: &str = "VI Launcher";
+pub const APP_NAME: &str = "Lucid";
 const DEFAULT_REGISTRY: &str = include_str!("../builds.default.json");
 const FIRST_FRAME_MARKER: &str = "swap chain: presenting to a window";
 const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
@@ -1165,31 +1165,94 @@ impl eframe::App for App {
     }
 }
 
+fn install_fonts(ctx: &egui::Context) {
+    let sans = std::fs::read("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf").ok();
+    let mono = std::fs::read("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf").ok();
+    let mono_bold = std::fs::read("/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf").ok();
+    if sans.is_none() && mono.is_none() {
+        return;
+    }
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(bytes) = sans {
+        fonts.font_data.insert(
+            "ui-sans".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "ui-sans".to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Name("ui-sans".into()))
+            .or_default()
+            .push("ui-sans".to_owned());
+    }
+    if let Some(bytes) = mono {
+        fonts.font_data.insert(
+            "ui-mono".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "ui-mono".to_owned());
+    }
+    if let Some(bytes) = mono_bold {
+        fonts.font_data.insert(
+            "ui-mono-bold".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("ui-mono-bold".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
 fn apply_style(ctx: &egui::Context) {
+    install_fonts(ctx);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = ui::BG;
-    visuals.window_fill = ui::CARD;
-    visuals.extreme_bg_color = Color32::from_rgba_unmultiplied(10, 8, 16, 235);
-    visuals.faint_bg_color = Color32::from_rgba_unmultiplied(26, 22, 40, 160);
+    visuals.window_fill = ui::SURFACE;
+    visuals.extreme_bg_color = Color32::from_rgb(16, 15, 18);
+    visuals.faint_bg_color = ui::SURFACE;
     visuals.override_text_color = Some(ui::TEXT);
-    visuals.widgets.inactive.bg_fill = ui::CARD;
-    visuals.widgets.inactive.weak_bg_fill = ui::CARD;
+    visuals.widgets.inactive.bg_fill = ui::RAISED;
+    visuals.widgets.inactive.weak_bg_fill = ui::RAISED;
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 46, 136, 40);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 46, 136, 40);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 42, 50);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 42, 50);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
-    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 46, 136, 70);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(52, 50, 58);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, ui::MUTED);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 46, 136, 90);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ui::PINK);
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, ui::CARD_BORDER);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 107, 94, 70);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ui::ACCENT);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, ui::HAIRLINE);
     visuals.window_corner_radius = egui::CornerRadius::same(10);
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
         style.spacing.window_margin = egui::Margin::same(14);
+        style.animation_time = 0.14;
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::new(13.5, egui::FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::new(12.0, egui::FontFamily::Monospace),
+        );
     });
 }
 
@@ -1438,7 +1501,7 @@ fn window_icon() -> Option<egui::IconData> {
 fn print_help() {
     println!("{APP_NAME}");
     println!();
-    println!("Usage: vi-launcher [--launch] [--print-env [build-id]]");
+    println!("Usage: lucid [--launch] [--print-env [build-id]]");
     println!();
     println!("  --launch             start the current build after the window opens");
     println!("  --print-env [id]     print the resolved command and environment and exit");
@@ -1499,7 +1562,7 @@ fn main() {
         return;
     }
     let Some(lock) = acquire_lock(&config_dir.join("launcher.lock")) else {
-        util::notify_error(APP_NAME, "VI Launcher is already running.");
+        util::notify_error(APP_NAME, &format!("{APP_NAME} is already running."));
         return;
     };
 
@@ -1508,7 +1571,7 @@ fn main() {
         .with_inner_size([940.0, 860.0])
         .with_min_inner_size([780.0, 620.0])
         .with_title(APP_NAME)
-        .with_app_id("vi-launcher");
+        .with_app_id("lucid");
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -1522,7 +1585,7 @@ fn main() {
         Box::new(move |creation| Ok(Box::new(App::new(core, creation, lock, auto_launch)))),
     );
     if let Err(err) = result {
-        eprintln!("vi-launcher: {err}");
+        eprintln!("lucid: {err}");
     }
 }
 

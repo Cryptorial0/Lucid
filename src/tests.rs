@@ -273,6 +273,88 @@ fn display_mode_check_uses_on_value() {
 }
 
 #[test]
+fn vodka_options_match_launcher_schema() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let vodka = registry
+        .builds
+        .iter()
+        .find(|build| build.id == "vodka")
+        .unwrap();
+    let option = |key: &str| {
+        vodka
+            .options
+            .iter()
+            .find(|option| option.key == key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let scale = option("LARP_UPSCALER_SCALE");
+    assert!(scale.values.contains(&"0.667".to_string()));
+    assert!(!scale.values.iter().any(|value| value == "quality"));
+    assert_eq!(model::option_choice_label(scale, "0.667"), "quality");
+    assert_eq!(
+        model::option_choice_label(scale, "0.333"),
+        "ultra performance"
+    );
+    assert!(option("LARP_SHARPENING")
+        .values
+        .contains(&"off".to_string()));
+    assert!(option("LARP_FRAME_GENERATION")
+        .values
+        .contains(&"2x".to_string()));
+    assert!(option("LARP_FRAME_GENERATOR")
+        .values
+        .contains(&"fsr".to_string()));
+    assert_eq!(option("LARP_DISPLAY_MODE").on, "borderless");
+    assert_eq!(option("LARP_DISPLAY_MODE").off, "windowed");
+}
+
+#[test]
+fn runtime_folders_beside_build_are_exposed() {
+    let temp = temp("runtime-env");
+    let build_dir = temp.path.join("vodka");
+    fs::create_dir_all(build_dir.join("fsr")).unwrap();
+    fs::create_dir_all(build_dir.join("xess")).unwrap();
+    fs::write(build_dir.join("fsr/amd_fidelityfx_loader_dx12.dll"), b"x").unwrap();
+    fs::write(build_dir.join("xess/libxess.dll"), b"x").unwrap();
+    let mut build = sample_build();
+    build.path = build_dir.to_string_lossy().into_owned();
+    let env = model::build_environment(
+        &build,
+        &values(BTreeMap::new(), ""),
+        "/g",
+        "",
+        "",
+        Path::new("/saves"),
+        Path::new("/logs/x.log"),
+    );
+    assert_eq!(
+        env["LARP_FSR_PATH"],
+        build_dir.join("fsr").to_string_lossy()
+    );
+    assert_eq!(
+        env["LARP_XESS_PATH"],
+        build_dir.join("xess").to_string_lossy()
+    );
+    assert!(!env.contains_key("LARP_DLSS_PATH"));
+
+    let mut options = BTreeMap::new();
+    options.insert(
+        "LARP_FSR_PATH".to_string(),
+        Value::String("/custom/fsr".into()),
+    );
+    let env = model::build_environment(
+        &build,
+        &values(options, ""),
+        "/g",
+        "",
+        "",
+        Path::new("/saves"),
+        Path::new("/logs/x.log"),
+    );
+    assert_eq!(env["LARP_FSR_PATH"], "/custom/fsr");
+}
+
+#[test]
 fn version_comes_from_marker_or_installed_tag() {
     let temp = temp("version");
     fs::write(
