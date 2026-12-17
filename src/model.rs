@@ -105,6 +105,8 @@ pub struct Build {
     pub exe_hint: String,
     pub env_prefix: String,
     pub prefix_default: String,
+    /// Build id in the PortWatch VI community data, for mods and Lab stats.
+    pub portwatch: String,
     pub env: BTreeMap<String, String>,
     pub options: Vec<BuildOption>,
     pub runner_env: Option<String>,
@@ -124,6 +126,7 @@ impl Default for Build {
             exe_hint: String::new(),
             env_prefix: "LARP".to_string(),
             prefix_default: String::new(),
+            portwatch: String::new(),
             env: BTreeMap::new(),
             options: Vec::new(),
             runner_env: None,
@@ -214,6 +217,17 @@ pub struct BuildValues {
     pub extra_env: String,
     /// Tag installed by the launcher's updater.
     pub installed_tag: String,
+    /// Per-machine override for the PortWatch VI build id.
+    pub portwatch_id: String,
+}
+
+/// PortWatch build id for a build, preferring the per-machine override.
+pub fn portwatch_id(build: &Build, values: &BuildValues) -> String {
+    let override_id = values.portwatch_id.trim();
+    if !override_id.is_empty() {
+        return override_id.to_string();
+    }
+    build.portwatch.trim().to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

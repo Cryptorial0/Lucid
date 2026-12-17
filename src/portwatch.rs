@@ -1,0 +1,1049 @@
+//! PortWatch VI data from portwatch-vi.xyz: the mods catalogue, tracker
+//! status and Lab build stats, plus mod download and install helpers.
+//!
+//! The site is static JSON on GitHub Pages, refreshed by its scout every few
+//! hours. We cache one snapshot under `vi-launcher/portwatch/snapshot.json`
+//! and only fetch again when the cache is older than `TTL_SECS` or the user
+//! hits Refresh. If a fetch fails the cached snapshot is used.
+
+use crate::util;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const BASE_URL: &str = "https://portwatch-vi.xyz";
+pub const SITE_URL: &str = "https://portwatch-vi.xyz/";
+pub const MODS_URL: &str = "https://portwatch-vi.xyz/mods/";
+pub const TTL_SECS: i64 = 30 * 60;
+
+/// Treat an explicit JSON `null` the same as a missing field.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snapshot {
+    pub fetched_at: i64,
+    pub mods: ModsFile,
+    pub tracker: Tracker,
+    pub community: Community,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModsFile {
+    pub updated: String,
+    pub testers: u64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub mods: Vec<ModEntry>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModEntry {
+    pub id: String,
+    pub name: String,
+    pub repo: String,
+    pub category: String,
+    pub also: Vec<String>,
+    pub likes: i64,
+    pub trending: i64,
+    pub today: i64,
+    pub stale: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub gh: GhMeta,
+    #[serde(deserialize_with = "null_as_default")]
+    pub works: Vec<Works>,
+}
+
+impl ModEntry {
+    pub fn description(&self) -> &str {
+        self.gh
+            .description
+            .as_deref()
+            .or(self.gh.lead.as_deref())
+            .unwrap_or("")
+    }
+
+    pub fn works_on(&self, build: &str) -> Option<&Works> {
+        self.works.iter().find(|works| works.build == build)
+    }
+
+    pub fn stars(&self) -> u64 {
+        self.gh.stars
+    }
+
+    pub fn release_tag(&self) -> Option<&str> {
+        self.gh.release.as_ref().map(|release| release.tag.as_str())
+    }
+
+    pub fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        let haystack = format!(
+            "{} {} {} {} {}",
+            self.name,
+            self.repo,
+            self.category,
+            self.description(),
+            self.gh.lead.as_deref().unwrap_or("")
+        )
+        .to_lowercase();
+        query
+            .split_whitespace()
+            .all(|token| haystack.contains(token))
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GhMeta {
+    pub description: Option<String>,
+    pub lead: Option<String>,
+    pub stars: u64,
+    pub forks: u64,
+    pub pushed_at: Option<String>,
+    pub licence: Option<String>,
+    pub language: Option<String>,
+    pub homepage: Option<String>,
+    pub archived: bool,
+    pub release: Option<Release>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Release {
+    pub tag: String,
+    pub at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Works {
+    pub build: String,
+    pub name: String,
+    pub yes: u64,
+    pub n: u64,
+    pub dev: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tracker {
+    pub updated: String,
+    pub exe: ExeStatus,
+    #[serde(deserialize_with = "null_as_default")]
+    pub news: Vec<NewsItem>,
+    #[serde(rename = "nukedBuilds", deserialize_with = "null_as_default")]
+    pub nuked: Vec<NukedBuild>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub dmca: Vec<DmcaNotice>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExeStatus {
+    pub status: String,
+    #[serde(rename = "expected")]
+    pub expected: Option<String>,
+    #[serde(rename = "releasedAt")]
+    pub released_at: Option<String>,
+    #[serde(rename = "by")]
+    pub by: Option<String>,
+    #[serde(rename = "note")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewsItem {
+    pub id: String,
+    pub date: String,
+    pub category: String,
+    pub title: String,
+    pub dek: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NukedBuild {
+    pub lab: Option<String>,
+    pub effort: Option<String>,
+    pub name: String,
+    pub repo: Option<String>,
+    pub at: String,
+    pub cause: String,
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DmcaNotice {
+    pub date: String,
+    pub url: String,
+    #[serde(rename = "repoCount")]
+    pub repo_count: u64,
+    pub tracked: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Community {
+    pub updated: String,
+    pub builds: BTreeMap<String, BuildStats>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildStats {
+    pub name: String,
+    pub repo: Option<String>,
+    pub status: String,
+    pub testers: u64,
+    #[serde(rename = "fpsRange")]
+    pub fps_range: Option<Vec<f64>>,
+    #[serde(rename = "byVendor")]
+    pub by_vendor: BTreeMap<String, VendorStats>,
+    #[serde(rename = "byOs")]
+    pub by_os: BTreeMap<String, VendorStats>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VendorStats {
+    pub reports: u64,
+    pub fps: Option<f64>,
+}
+
+impl BuildStats {
+    pub fn vendor_fps(&self, vendor: &str) -> Option<f64> {
+        self.by_vendor
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(vendor))
+            .and_then(|(_, stats)| stats.fps)
+    }
+
+    pub fn os_fps(&self, os: &str) -> Option<f64> {
+        self.by_os
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(os))
+            .and_then(|(_, stats)| stats.fps)
+    }
+}
+
+/// A warning about the selected build in the tracker data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildAlert {
+    pub text: String,
+    pub url: Option<String>,
+}
+
+impl Snapshot {
+    pub fn exe_line(&self) -> String {
+        let exe = &self.tracker.exe;
+        match exe.status.as_str() {
+            "released" => {
+                let date = exe
+                    .released_at
+                    .as_deref()
+                    .map(short_date)
+                    .or_else(|| exe.expected.as_deref().map(short_date));
+                match date {
+                    Some(date) => format!("Exe released {date}"),
+                    None => "Exe released".to_string(),
+                }
+            }
+            "" => "Exe status unknown".to_string(),
+            other => match exe.expected.as_deref() {
+                Some(date) => format!("Exe {other}, expected {}", short_date(date)),
+                None => format!("Exe {other}"),
+            },
+        }
+    }
+
+    pub fn latest_news(&self) -> Option<&NewsItem> {
+        self.tracker.news.first()
+    }
+
+    /// Tracker warnings that name the given PortWatch build id.
+    pub fn build_alerts(&self, portwatch_id: &str) -> Vec<BuildAlert> {
+        let id = portwatch_id.trim();
+        if id.is_empty() {
+            return Vec::new();
+        }
+        let mut alerts = Vec::new();
+        for nuked in &self.tracker.nuked {
+            let named = [nuked.lab.as_deref(), nuked.effort.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|value| value == id);
+            if named {
+                let name = if nuked.name.trim().is_empty() {
+                    id
+                } else {
+                    nuked.name.as_str()
+                };
+                alerts.push(BuildAlert {
+                    text: format!("{} was taken down ({}, {})", name, nuked.cause, nuked.at),
+                    url: nuked.url.clone(),
+                });
+            }
+        }
+        for notice in &self.tracker.dmca {
+            if notice.tracked.iter().any(|tracked| tracked == id) {
+                alerts.push(BuildAlert {
+                    text: format!("DMCA notice {} names {}", notice.date, id),
+                    url: if notice.url.trim().is_empty() {
+                        None
+                    } else {
+                        Some(notice.url.clone())
+                    },
+                });
+            }
+        }
+        alerts
+    }
+}
+
+/// Turn a full ISO date or timestamp into `YYYY-MM-DD`.
+pub fn short_date(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 10 {
+        trimmed[..10].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub struct LoadResult {
+    pub snapshot: Snapshot,
+    pub from_cache: bool,
+    pub warning: Option<String>,
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .user_agent("lucid")
+        .timeout_global(Some(Duration::from_secs(30)))
+        .max_redirects(5)
+        .build()
+        .into()
+}
+
+fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|err| format!("{url}: {err}"))?;
+    response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| format!("{url}: {err}"))
+}
+
+pub fn parse_snapshot(
+    mods_json: &str,
+    tracker_json: &str,
+    community_json: &str,
+    fetched_at: i64,
+) -> Result<Snapshot, String> {
+    let mods: ModsFile =
+        serde_json::from_str(mods_json).map_err(|err| format!("mods.json: {err}"))?;
+    let tracker: Tracker =
+        serde_json::from_str(tracker_json).map_err(|err| format!("tracker.json: {err}"))?;
+    let community: Community =
+        serde_json::from_str(community_json).map_err(|err| format!("community.json: {err}"))?;
+    Ok(Snapshot {
+        fetched_at,
+        mods,
+        tracker,
+        community,
+    })
+}
+
+pub fn cache_path(portwatch_dir: &Path) -> PathBuf {
+    portwatch_dir.join("snapshot.json")
+}
+
+pub fn installed_path(portwatch_dir: &Path) -> PathBuf {
+    portwatch_dir.join("installed.json")
+}
+
+pub fn staging_dir(portwatch_dir: &Path, mod_id: &str) -> PathBuf {
+    portwatch_dir.join("staging").join(sanitize_id(mod_id))
+}
+
+fn sanitize_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn read_cache(path: &Path) -> Option<Snapshot> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Snapshot>(&text).ok()
+}
+
+fn write_cache(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
+    let value =
+        serde_json::to_value(snapshot).map_err(|err| format!("serialize snapshot: {err}"))?;
+    util::write_json_atomic(path, &value)
+}
+
+fn fetch_snapshot() -> Result<Snapshot, String> {
+    let agent = agent();
+    let mods_json = fetch_text(&agent, &format!("{BASE_URL}/data/mods.json"))?;
+    let tracker_json = fetch_text(&agent, &format!("{BASE_URL}/data/tracker.json"))?;
+    let community_json = fetch_text(&agent, &format!("{BASE_URL}/data/community.json"))?;
+    parse_snapshot(
+        &mods_json,
+        &tracker_json,
+        &community_json,
+        util::now_epoch(),
+    )
+}
+
+/// Return a fresh cached snapshot when possible, otherwise fetch all three
+/// JSON files. On network failure an older cache is returned with a warning.
+pub fn load(portwatch_dir: &Path, force: bool) -> Result<LoadResult, String> {
+    let path = cache_path(portwatch_dir);
+    let cached = read_cache(&path);
+    if !force {
+        if let Some(snapshot) = &cached {
+            if util::now_epoch() - snapshot.fetched_at < TTL_SECS {
+                return Ok(LoadResult {
+                    snapshot: snapshot.clone(),
+                    from_cache: true,
+                    warning: None,
+                });
+            }
+        }
+    }
+    match fetch_snapshot() {
+        Ok(snapshot) => {
+            if let Err(err) = write_cache(&path, &snapshot) {
+                return Ok(LoadResult {
+                    snapshot,
+                    from_cache: false,
+                    warning: Some(format!("cache not saved: {err}")),
+                });
+            }
+            Ok(LoadResult {
+                snapshot,
+                from_cache: false,
+                warning: None,
+            })
+        }
+        Err(err) => match cached {
+            Some(snapshot) => Ok(LoadResult {
+                snapshot,
+                from_cache: true,
+                warning: Some(err),
+            }),
+            None => Err(err),
+        },
+    }
+}
+
+// --- mod releases and installs ------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstalledMod {
+    pub mod_id: String,
+    pub name: String,
+    pub repo: String,
+    pub tag: String,
+    pub build_id: String,
+    pub target: String,
+    pub files: Vec<String>,
+    pub installed_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstalledFile {
+    pub mods: Vec<InstalledMod>,
+}
+
+impl InstalledFile {
+    pub fn for_build<'a>(&'a self, build_id: &str) -> Vec<&'a InstalledMod> {
+        self.mods
+            .iter()
+            .filter(|entry| entry.build_id == build_id)
+            .collect()
+    }
+
+    pub fn has(&self, mod_id: &str, build_id: &str) -> bool {
+        self.mods
+            .iter()
+            .any(|entry| entry.mod_id == mod_id && entry.build_id == build_id)
+    }
+}
+
+pub fn read_installed(path: &Path) -> InstalledFile {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<InstalledFile>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_installed(path: &Path, installed: &InstalledFile) -> Result<(), String> {
+    let value =
+        serde_json::to_value(installed).map_err(|err| format!("serialize installs: {err}"))?;
+    util::write_json_atomic(path, &value)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Asset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct GhRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+fn parse_releases(payload: &str) -> Result<Vec<GhRelease>, String> {
+    let value: Value = serde_json::from_str(payload)
+        .map_err(|err| format!("GitHub response is not JSON: {err}"))?;
+    if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
+        return Err(format!("GitHub API: {message}"));
+    }
+    serde_json::from_value(value)
+        .map_err(|err| format!("GitHub response shape is unexpected: {err}"))
+}
+
+fn best_zip_asset(assets: &[Asset]) -> Option<&Asset> {
+    let mut best: Option<(&Asset, i32)> = None;
+    for asset in assets {
+        let name = asset.name.to_lowercase();
+        if name.contains("source") || name.contains("sha256") || name.contains("checksum") {
+            continue;
+        }
+        if !name.ends_with(".zip") {
+            continue;
+        }
+        let mut score = 0;
+        if name.contains("win") {
+            score += 2;
+        }
+        if name.contains("64") || name.contains("x64") {
+            score += 1;
+        }
+        if best.map(|(_, s)| score > s).unwrap_or(true) {
+            best = Some((asset, score));
+        }
+    }
+    best.map(|(asset, _)| asset)
+}
+
+/// Pick the newest release (stable before prerelease) that ships a zip asset.
+pub fn select_release_asset(payload: &str) -> Result<Option<(String, Asset)>, String> {
+    let releases = parse_releases(payload)?;
+    for stable_only in [true, false] {
+        for release in &releases {
+            if stable_only && release.prerelease {
+                continue;
+            }
+            if let Some(asset) = best_zip_asset(&release.assets) {
+                return Ok(Some((release.tag_name.clone(), asset.clone())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn release_page_url(repo: &str) -> String {
+    format!("https://github.com/{repo}/releases/latest")
+}
+
+pub fn repo_url(repo: &str) -> String {
+    format!("https://github.com/{repo}")
+}
+
+pub fn fetch_latest_zip(repo: &str) -> Result<(String, Asset), String> {
+    let agent = agent();
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
+    let payload = fetch_text(&agent, &url)?;
+    select_release_asset(&payload)?.ok_or_else(|| {
+        format!("No .zip release asset for {repo}. Install it manually from the release page.")
+    })
+}
+
+fn download_file(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<u64, String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+    }
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|err| format!("download {url}: {err}"))?;
+    let mut reader = response.into_body().into_reader();
+    let mut file = File::create(dest).map_err(|err| format!("{}: {err}", dest.display()))?;
+    std::io::copy(&mut reader, &mut file).map_err(|err| format!("write {}: {err}", dest.display()))
+}
+
+/// Extract a zip archive without allowing entries outside `dest`.
+pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|err| format!("{}: {err}", dest.display()))?;
+    let file = File::open(archive).map_err(|err| format!("{}: {err}", archive.display()))?;
+    let mut zip =
+        zip::ZipArchive::new(file).map_err(|err| format!("open {}: {err}", archive.display()))?;
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|err| format!("read entry {index}: {err}"))?;
+        let Some(name) = entry.enclosed_name() else {
+            continue;
+        };
+        let out = dest.join(&name);
+        if entry.is_dir() {
+            fs::create_dir_all(&out).map_err(|err| format!("{}: {err}", out.display()))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+        }
+        let mut outfile = File::create(&out).map_err(|err| format!("{}: {err}", out.display()))?;
+        std::io::copy(&mut entry, &mut outfile)
+            .map_err(|err| format!("write {}: {err}", out.display()))?;
+    }
+    Ok(())
+}
+
+fn list_files(root: &Path) -> Vec<String> {
+    fn walk(current: &Path, root: &Path, out: &mut Vec<String>) {
+        let Ok(read_dir) = fs::read_dir(current) else {
+            return;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                walk(&path, root, out);
+            } else if file_type.is_file() {
+                if let Ok(relative) = path.strip_prefix(root) {
+                    out.push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, root, &mut files);
+    files.sort();
+    files
+}
+
+/// If the archive wrapped everything in one top-level folder, return its
+/// contents root.
+pub fn content_root(extract_dir: &Path) -> PathBuf {
+    let Ok(read_dir) = fs::read_dir(extract_dir) else {
+        return extract_dir.to_path_buf();
+    };
+    let mut dirs = Vec::new();
+    let mut files = 0usize;
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        if name == "__MACOSX" {
+            continue;
+        }
+        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            dirs.push(entry.path());
+        } else {
+            files += 1;
+        }
+    }
+    if dirs.len() == 1 && files == 0 {
+        dirs.remove(0)
+    } else {
+        extract_dir.to_path_buf()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InstallPlan {
+    pub mod_id: String,
+    pub name: String,
+    pub repo: String,
+    pub tag: String,
+    pub asset_name: String,
+    pub asset_size: u64,
+    pub staging: PathBuf,
+    pub content: PathBuf,
+    pub files: Vec<String>,
+    pub build_id: String,
+    pub target: PathBuf,
+}
+
+/// Download the newest zip release for a mod into staging and list its files.
+pub fn prepare_install(
+    portwatch_dir: &Path,
+    mod_id: &str,
+    name: &str,
+    repo: &str,
+    build_id: &str,
+    target: &Path,
+) -> Result<InstallPlan, String> {
+    let (tag, asset) = fetch_latest_zip(repo)?;
+    let staging = staging_dir(portwatch_dir, mod_id);
+    if staging.exists() {
+        fs::remove_dir_all(&staging).map_err(|err| format!("{}: {err}", staging.display()))?;
+    }
+    fs::create_dir_all(&staging).map_err(|err| format!("{}: {err}", staging.display()))?;
+    let archive = staging.join("download.zip");
+    let agent = agent();
+    let size = download_file(&agent, &asset.browser_download_url, &archive)?;
+    let extracted = staging.join("files");
+    extract_zip(&archive, &extracted)?;
+    let content = content_root(&extracted);
+    let files = list_files(&content);
+    if files.is_empty() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("{}: the archive has no files", asset.name));
+    }
+    Ok(InstallPlan {
+        mod_id: mod_id.to_string(),
+        name: name.to_string(),
+        repo: repo.to_string(),
+        tag,
+        asset_name: asset.name,
+        asset_size: if asset.size > 0 { asset.size } else { size },
+        staging,
+        content,
+        files,
+        build_id: build_id.to_string(),
+        target: target.to_path_buf(),
+    })
+}
+
+/// Files in the plan that already exist under `target`.
+pub fn conflicts(plan: &InstallPlan, target: &Path) -> Vec<String> {
+    plan.files
+        .iter()
+        .filter(|relative| target.join(relative).exists())
+        .cloned()
+        .collect()
+}
+
+/// Copy the staged files into `target` and record them for uninstall.
+pub fn apply_install(
+    plan: &InstallPlan,
+    target: &Path,
+    installed_path: &Path,
+) -> Result<InstalledMod, String> {
+    if plan.files.is_empty() {
+        return Err("nothing to install".to_string());
+    }
+    fs::create_dir_all(target).map_err(|err| format!("{}: {err}", target.display()))?;
+    for relative in &plan.files {
+        let source = plan.content.join(relative);
+        let destination = target.join(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+        }
+        fs::copy(&source, &destination)
+            .map_err(|err| format!("copy {}: {err}", destination.display()))?;
+    }
+    let entry = InstalledMod {
+        mod_id: plan.mod_id.clone(),
+        name: plan.name.clone(),
+        repo: plan.repo.clone(),
+        tag: plan.tag.clone(),
+        build_id: plan.build_id.clone(),
+        target: target.to_string_lossy().into_owned(),
+        files: plan.files.clone(),
+        installed_at: util::now_epoch(),
+    };
+    let mut installed = read_installed(installed_path);
+    installed.mods.retain(|existing| {
+        !(existing.mod_id == entry.mod_id && existing.build_id == entry.build_id)
+    });
+    installed.mods.push(entry.clone());
+    write_installed(installed_path, &installed)?;
+    let _ = fs::remove_dir_all(&plan.staging);
+    Ok(entry)
+}
+
+/// Remove the files recorded for a mod and drop its manifest entry.
+pub fn uninstall(installed_path: &Path, mod_id: &str, build_id: &str) -> Result<usize, String> {
+    let mut installed = read_installed(installed_path);
+    let Some(index) = installed
+        .mods
+        .iter()
+        .position(|entry| entry.mod_id == mod_id && entry.build_id == build_id)
+    else {
+        return Err("mod is not recorded as installed".to_string());
+    };
+    let entry = installed.mods.remove(index);
+    let target = PathBuf::from(&entry.target);
+    let mut removed = 0usize;
+    for relative in &entry.files {
+        let path = target.join(relative);
+        let inside = path
+            .canonicalize()
+            .ok()
+            .zip(target.canonicalize().ok())
+            .map(|(path, root)| path.starts_with(&root))
+            .unwrap_or(false);
+        if !inside {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+        if let Some(parent) = path.parent() {
+            prune_empty_dirs(parent, &target);
+        }
+    }
+    write_installed(installed_path, &installed)?;
+    Ok(removed)
+}
+
+fn prune_empty_dirs(dir: &Path, root: &Path) {
+    let mut current = dir.to_path_buf();
+    while current.starts_with(root) && current != root {
+        if fs::remove_dir(&current).is_err() {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent.to_path_buf();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_date_trims_timestamps() {
+        assert_eq!(short_date("2026-11-23T14:36:00Z"), "2026-11-23");
+        assert_eq!(short_date("2026-12-08"), "2026-12-08");
+    }
+
+    #[test]
+    fn release_asset_prefers_stable_zip() {
+        let payload = r#"[
+            {"tag_name": "v2-beta", "prerelease": true, "assets": [
+                {"name": "mod-win64.zip", "browser_download_url": "https://example.invalid/beta.zip", "size": 10}
+            ]},
+            {"tag_name": "v1", "prerelease": false, "assets": [
+                {"name": "source.zip", "browser_download_url": "https://example.invalid/source.zip", "size": 1},
+                {"name": "mod-win64.zip", "browser_download_url": "https://example.invalid/win.zip", "size": 20},
+                {"name": "mod-linux.tar.gz", "browser_download_url": "https://example.invalid/linux.tar.gz", "size": 30}
+            ]}
+        ]"#;
+        let (tag, asset) = select_release_asset(payload).unwrap().unwrap();
+        assert_eq!(tag, "v1");
+        assert_eq!(asset.name, "mod-win64.zip");
+        assert_eq!(
+            asset.browser_download_url,
+            "https://example.invalid/win.zip"
+        );
+    }
+
+    #[test]
+    fn release_asset_reports_api_errors() {
+        let err = select_release_asset(r#"{"message": "API rate limit exceeded"}"#).unwrap_err();
+        assert!(err.contains("rate limit"));
+    }
+
+    #[test]
+    fn content_root_unwraps_single_folder() {
+        let temp = util::TempDir::new("pw-root");
+        let single = temp.path.join("single");
+        fs::create_dir_all(single.join("nested")).unwrap();
+        fs::write(single.join("nested/plugin.dll"), b"x").unwrap();
+        assert_eq!(content_root(&single), single.join("nested"));
+
+        let flat = temp.path.join("flat");
+        fs::create_dir_all(&flat).unwrap();
+        fs::write(flat.join("plugin.dll"), b"x").unwrap();
+        assert_eq!(content_root(&flat), flat);
+    }
+
+    #[test]
+    fn extract_zip_rejects_parent_paths() {
+        let temp = util::TempDir::new("pw-zip");
+        let archive = temp.path.join("mod.zip");
+        {
+            let file = File::create(&archive).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("../escape.dll", options).unwrap();
+            use std::io::Write;
+            writer.write_all(b"nope").unwrap();
+            writer.start_file("wrap/plugin.dll", options).unwrap();
+            writer.write_all(b"ok").unwrap();
+            writer.finish().unwrap();
+        }
+        let dest = temp.path.join("out");
+        extract_zip(&archive, &dest).unwrap();
+        assert!(dest.join("wrap/plugin.dll").is_file());
+        assert!(!temp.path.join("escape.dll").exists());
+    }
+
+    #[test]
+    fn apply_and_uninstall_mod() {
+        let temp = util::TempDir::new("pw-install");
+        let portwatch_dir = temp.path.join("portwatch");
+        let staging = portwatch_dir.join("staging/test-mod");
+        let content = staging.join("files");
+        fs::create_dir_all(content.join("sub")).unwrap();
+        fs::write(content.join("plugin.dll"), b"dll").unwrap();
+        fs::write(content.join("sub/config.ini"), b"cfg").unwrap();
+        let plan = InstallPlan {
+            mod_id: "test-mod".to_string(),
+            name: "Test Mod".to_string(),
+            repo: "owner/repo".to_string(),
+            tag: "v1".to_string(),
+            asset_name: "test.zip".to_string(),
+            asset_size: 3,
+            staging: staging.clone(),
+            content: content.clone(),
+            files: vec!["plugin.dll".to_string(), "sub/config.ini".to_string()],
+            build_id: "vodka".to_string(),
+            target: temp.path.join("mods"),
+        };
+        let target = temp.path.join("mods");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("plugin.dll"), b"old").unwrap();
+        assert_eq!(conflicts(&plan, &target), vec!["plugin.dll".to_string()]);
+
+        let installed_path = installed_path(&portwatch_dir);
+        let entry = apply_install(&plan, &target, &installed_path).unwrap();
+        assert_eq!(entry.files.len(), 2);
+        assert_eq!(fs::read(target.join("plugin.dll")).unwrap(), b"dll");
+        assert!(target.join("sub/config.ini").is_file());
+        assert!(!staging.exists());
+        let saved = read_installed(&installed_path);
+        assert!(saved.has("test-mod", "vodka"));
+        assert_eq!(saved.for_build("vodka").len(), 1);
+
+        let removed = uninstall(&installed_path, "test-mod", "vodka").unwrap();
+        assert_eq!(removed, 2);
+        assert!(!target.join("plugin.dll").exists());
+        assert!(!target.join("sub").exists());
+        assert!(target.is_dir());
+        assert!(!read_installed(&installed_path).has("test-mod", "vodka"));
+    }
+
+    #[test]
+    fn mod_entry_matching_and_works() {
+        let entry: ModEntry = serde_json::from_str(
+            r#"{
+                "id": "vice-patch",
+                "name": "Vice Patch",
+                "repo": "HexAbyss/vice-patch",
+                "category": "fixes",
+                "gh": {"description": "Fixes and small additions for GTA VI on Vodka", "stars": 7, "release": {"tag": "v0.1.0-alpha", "at": "2026-12-17T08:45:06Z"}},
+                "works": [{"build": "vodka", "name": "vodka", "yes": 1, "n": 1, "dev": true}]
+            }"#,
+        )
+        .unwrap();
+        assert!(entry.matches("vice vodka"));
+        assert!(!entry.matches("multiplayer"));
+        assert_eq!(entry.stars(), 7);
+        assert_eq!(entry.release_tag(), Some("v0.1.0-alpha"));
+        let works = entry.works_on("vodka").unwrap();
+        assert_eq!(works.yes, 1);
+        assert!(entry.works_on("cnf").is_none());
+    }
+
+    #[test]
+    fn snapshot_parses_and_flags_builds() {
+        let mods = r#"{"updated": "2026-12-17T10:25:36.837Z", "testers": 218, "mods": []}"#;
+        let tracker = r#"{
+            "updated": "2026-12-17T09:17:29.539Z",
+            "exe": {"status": "released", "expected": "2026-11-23", "releasedAt": "2026-11-23T14:36:00Z"},
+            "news": [{"id": "n1", "date": "2026-12-11", "category": "Takedown", "title": "Take-Two notice", "dek": "Cloudflare notice"}],
+            "nukedBuilds": [{"lab": "victory-nvidia", "name": "VIctory-NVIDIA", "at": "2026-12-01", "cause": "dmca"}],
+            "dmca": [{"date": "2026-12-15", "url": "https://example.invalid/dmca", "tracked": ["kelvaroq"]}]
+        }"#;
+        let community = r#"{
+            "updated": "2026-12-17T10:00:00Z",
+            "builds": {
+                "vodka": {
+                    "name": "vodka",
+                    "status": "testing",
+                    "testers": 625,
+                    "fpsRange": [28.1, 29.5],
+                    "byVendor": {"AMD": {"reports": 95, "fps": 30.3}},
+                    "byOs": {"Linux": {"reports": 18, "fps": 30.4}}
+                }
+            }
+        }"#;
+        let snapshot = parse_snapshot(mods, tracker, community, 100).unwrap();
+        assert_eq!(snapshot.exe_line(), "Exe released 2026-11-23");
+        assert_eq!(snapshot.latest_news().unwrap().title, "Take-Two notice");
+        assert!(snapshot.build_alerts("vodka").is_empty());
+        let alerts = snapshot.build_alerts("victory-nvidia");
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].text.contains("taken down"));
+        let alerts = snapshot.build_alerts("kelvaroq");
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].url.as_deref(),
+            Some("https://example.invalid/dmca")
+        );
+        let stats = &snapshot.community.builds["vodka"];
+        assert_eq!(stats.vendor_fps("AMD"), Some(30.3));
+        assert_eq!(stats.os_fps("Linux"), Some(30.4));
+        assert_eq!(stats.fps_range.as_ref().unwrap()[0], 28.1);
+    }
+
+    #[test]
+    fn cache_round_trip_avoids_network() {
+        let temp = util::TempDir::new("pw-cache");
+        let dir = temp.path.join("portwatch");
+        let snapshot = Snapshot {
+            fetched_at: util::now_epoch(),
+            ..Default::default()
+        };
+        write_cache(&cache_path(&dir), &snapshot).unwrap();
+        let loaded = load(&dir, false).unwrap();
+        assert!(loaded.from_cache);
+        assert!(loaded.warning.is_none());
+    }
+
+    #[test]
+    #[ignore = "hits portwatch-vi.xyz"]
+    fn live_fetch_parses_real_data() {
+        let temp = util::TempDir::new("pw-live");
+        let dir = temp.path.join("portwatch");
+        let loaded = load(&dir, true).expect("live PortWatch fetch");
+        assert!(loaded.warning.is_none());
+        assert!(loaded.snapshot.mods.mods.len() > 50);
+        assert!(!loaded.snapshot.tracker.news.is_empty());
+        assert!(loaded.snapshot.community.builds.contains_key("vodka"));
+        assert!(cache_path(&dir).is_file());
+    }
+}

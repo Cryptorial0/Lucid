@@ -1,12 +1,13 @@
-# VI Launcher
+# Lucid
 
 One Rust + egui launcher for every Linux build of the Xbox Series compatibility
-layer in use here: LARP, LARP-AMD, VODKA, and any fork added later. Settings,
-options, update sources and preserved files live in the build registry, so a
-new build is a JSON entry, not a code change.
+layer in use here: LARP, LARP-AMD, VODKA, Kovak and any fork added later.
+Settings, options, update sources and preserved files live in the build
+registry, so a new build is a JSON entry, not a code change.
 
 Save files live in one directory shared by every build, with a timestamped
-backup taken before each launch.
+backup taken before each launch. A PortWatch VI tab tracks community mods, the
+leaked exe status and takedown notices.
 
 ## Layout
 
@@ -16,6 +17,7 @@ backup taken before each launch.
   src/
     main.rs                   event loop, process supervision, actions
     model.rs                  registry, settings, env and command resolution
+    portwatch.rs              PortWatch VI catalogue, tracker and mod installs
     saves.rs                  shared-save snapshots, prune, restore, migrate
     updater.rs                GitHub release check and install
     drpc.rs                   native Discord Rich Presence IPC
@@ -33,6 +35,9 @@ backup taken before each launch.
   saves/                      the shared LARP_LINUX_DATA for every build
   backups/                    timestamps included in the file name
   logs/<build>.log            LARP_LINUX_LOG per build
+  portwatch/snapshot.json     cached PortWatch VI data (30 minute TTL)
+  portwatch/installed.json    files installed per mod and build
+  portwatch/staging/          temporary download and extract folders
 ```
 
 Build folders stay where they are (`~/Downloads/Compressed/Larp`,
@@ -46,10 +51,10 @@ cd ~/Documents/GitHub/VI-Launcher
 ./install.sh
 ```
 
-That builds the release binary, installs it to `~/.local/bin/vi-launcher`,
+That builds the release binary, installs it to `~/.local/bin/lucid`,
 seeds `~/.config/vi-launcher/settings.json` from `~/.config/larp/linux.env`
 when it exists, installs the icon and writes
-`~/.local/share/applications/vi-launcher.desktop`. It also removes the old
+`~/.local/share/applications/lucid.desktop`. It also removes the old
 `larp.desktop`, `larp-amd.desktop` and `vodka.desktop` entries that pointed at
 the per-build launchers.
 
@@ -62,9 +67,9 @@ cargo test
 ## CLI
 
 ```bash
-vi-launcher --print-env larp     # resolved command and environment, then exit
-vi-launcher --launch             # start the current build after the window opens
-vi-launcher --help
+lucid --print-env larp     # resolved command and environment, then exit
+lucid --launch             # start the current build after the window opens
+lucid --help
 ```
 
 ## How a build is launched
@@ -94,6 +99,7 @@ binary. Fields per build:
 | `path` | build folder, `~` allowed |
 | `linux_dir` | folder holding `run.sh` and `setup.sh`, usually `linux` |
 | `prefix_default` | default `WINEPREFIX` for this build |
+| `portwatch` | PortWatch VI build id (`cnf`, `larp-amd`, `vodka`, empty for none) |
 | `env` | fixed environment for this build (for example an AMD GPU hint) |
 | `options` | GUI schema: `arg-combo`, `env-combo`, `env-check`, `env-dir`, `env-text` |
 | `runner_env` / `runners` | optional Proton or Wine selector (VODKA uses `VODKA_RUNNER`) |
@@ -156,6 +162,29 @@ downloads the zip, extracts it, merges it over the build folder and restores
 the files matching `preserve`. `clear_cache` folders are emptied when an update
 is installed. The installed tag is stored in settings, so a second check says
 "already up to date".
+
+## PortWatch
+
+The tracker and mod catalogue come from `portwatch-vi.xyz` (the old
+`portwatch.xyz` domain is expired). The launcher fetches `data/mods.json`,
+`data/tracker.json` and `data/community.json` with `ureq` on a worker thread
+and caches one snapshot for 30 minutes; a refresh failure keeps serving the
+cached copy.
+
+- The strip under the tabs shows the leaked exe status, the latest PortWatch
+  headline, and any takedown or DMCA entry that names the selected build.
+- The Mods tab lists the catalogue for the selected build's PortWatch id.
+  Defaults in the registry are `cnf` for LARP (LarpCity), `larp-amd` for
+  LARP-AMD and `vodka` for VODKA; Kovak has no PortWatch build id. Use
+  `portwatch` in the registry or the PortWatch id field under Options to
+  override it per machine.
+- Install resolves the newest stable zip release asset from GitHub, extracts
+  it under `vi-launcher/portwatch/staging`, shows the files and target folder
+  (`<build>/mods` by default, the folder VODKA reads and `LARP_MODS_DIR` can
+  point at), then copies them after confirmation. Files are recorded in
+  `portwatch/installed.json`; Uninstall removes only those files. Releases
+  without a zip asset or GitHub API rate limits end with an error and the
+  repo link for a manual install.
 
 ## Notes
 

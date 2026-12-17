@@ -2,6 +2,7 @@
 //! tabs, a settings page and a terminal-style output drawer.
 
 use crate::model::{self, Build, BuildOption, BuildValues};
+use crate::portwatch::{self, InstallPlan};
 use crate::saves::BackupEntry;
 use crate::updater::UpdateInfo;
 use crate::util;
@@ -52,7 +53,27 @@ fn animate_bool(ctx: &egui::Context, id: egui::Id, value: bool, seconds: f32) ->
 pub enum Tab {
     Play,
     Options,
+    Mods,
     Saves,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModSort {
+    Trending,
+    Stars,
+    Recent,
+    Name,
+}
+
+impl ModSort {
+    fn label(self) -> &'static str {
+        match self {
+            ModSort::Trending => "Trending",
+            ModSort::Stars => "Stars",
+            ModSort::Recent => "Recent",
+            ModSort::Name => "Name",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +142,21 @@ pub enum Action {
         template: String,
     },
     SaveDirty,
+    OpenUrl(String),
+    PortwatchRefresh,
+    InstallMod {
+        mod_id: String,
+        name: String,
+        repo: String,
+    },
+    CancelInstall,
+    ConfirmInstall {
+        target: String,
+    },
+    UninstallMod {
+        mod_id: String,
+        build_id: String,
+    },
 }
 
 pub struct UiState {
@@ -149,6 +185,16 @@ pub struct UiState {
     pub show_settings: bool,
     pub tab: Tab,
     pub log_open: bool,
+    pub portwatch: Option<portwatch::Snapshot>,
+    pub portwatch_error: Option<String>,
+    pub portwatch_loading: bool,
+    pub mods_query: String,
+    pub mods_all_builds: bool,
+    pub mods_sort: ModSort,
+    pub installing_mod: Option<String>,
+    pub install_plan: Option<InstallPlan>,
+    pub install_target: String,
+    pub installed: portwatch::InstalledFile,
 }
 
 impl UiState {
@@ -179,6 +225,16 @@ impl UiState {
             show_settings: false,
             tab: Tab::Play,
             log_open: false,
+            portwatch: None,
+            portwatch_error: None,
+            portwatch_loading: false,
+            mods_query: String::new(),
+            mods_all_builds: false,
+            mods_sort: ModSort::Trending,
+            installing_mod: None,
+            install_plan: None,
+            install_target: String::new(),
+            installed: portwatch::InstalledFile::default(),
         }
     }
 
@@ -311,6 +367,7 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
     draw_update(ctx, state);
     draw_restore(ctx, core, state);
     draw_add_build(ctx, state);
+    draw_install(ctx, state);
 }
 
 fn draw_header(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
@@ -574,6 +631,7 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         for (tab, label) in [
             (Tab::Play, "Overview"),
             (Tab::Options, "Options"),
+            (Tab::Mods, "Mods"),
             (Tab::Saves, "Saves"),
         ] {
             let selected = state.tab == tab;
@@ -630,6 +688,11 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     });
     ui.add_space(12.0);
 
+    let values = core.values(&build.id);
+    let pw_id = model::portwatch_id(&build, &values);
+    draw_portwatch_strip(ui, state, &pw_id);
+    ui.add_space(10.0);
+
     let log_t = animate_bool(
         ui.ctx(),
         egui::Id::new("output-drawer"),
@@ -642,7 +705,8 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let tab_index = match state.tab {
         Tab::Play => 0.0,
         Tab::Options => 1.0,
-        Tab::Saves => 2.0,
+        Tab::Mods => 2.0,
+        Tab::Saves => 3.0,
     };
     let tab_pos = ui
         .ctx()
@@ -659,6 +723,7 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             match state.tab {
                 Tab::Play => draw_overview(ui, core, state, &build),
                 Tab::Options => draw_options(ui, core, state, &build),
+                Tab::Mods => draw_mods(ui, core, state, &build),
                 Tab::Saves => draw_saves(ui, core, state),
             }
         });
@@ -675,6 +740,517 @@ fn hairline(ui: &mut egui::Ui) {
 
 fn group_title(ui: &mut egui::Ui, title: &str) {
     ui.label(RichText::new(title).size(12.0).color(MUTED));
+    ui.add_space(6.0);
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    let clean = text.replace(['\n', '\r'], " ");
+    if clean.chars().count() <= max_chars {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(max_chars.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+fn draw_portwatch_strip(ui: &mut egui::Ui, state: &mut UiState, pw_id: &str) {
+    let loading = state.portwatch_loading;
+    let cached_only = state.portwatch_error.is_some();
+    let (exe_line, news_line, alerts, updated) = match state.portwatch.as_ref() {
+        Some(snapshot) => {
+            let news_line = snapshot.latest_news().map(|news| {
+                format!(
+                    "{}  {}",
+                    portwatch::short_date(&news.date),
+                    truncate(&news.title, 120)
+                )
+            });
+            (
+                snapshot.exe_line(),
+                news_line,
+                snapshot.build_alerts(pw_id),
+                portwatch::short_date(&snapshot.tracker.updated),
+            )
+        }
+        None => (String::new(), None, Vec::new(), String::new()),
+    };
+    let error = state.portwatch_error.clone();
+
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                let color = if !alerts.is_empty() {
+                    AMBER
+                } else if state.portwatch.is_some() {
+                    ACCENT
+                } else {
+                    MUTED
+                };
+                ui.painter().circle_filled(dot.center(), 3.0, color);
+                ui.label(RichText::new("PortWatch").size(11.5).color(MUTED));
+                if let Some(snapshot) = state.portwatch.as_ref() {
+                    let _ = snapshot;
+                    ui.label(RichText::new(&exe_line).size(12.5).color(TEXT));
+                    if !updated.is_empty() {
+                        ui.label(
+                            RichText::new(format!("updated {updated}"))
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    }
+                } else if loading {
+                    ui.label(
+                        RichText::new("Loading tracker and mods...")
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                } else if let Some(err) = &error {
+                    ui.label(
+                        RichText::new(format!("Unavailable: {}", truncate(err, 90)))
+                            .size(12.0)
+                            .color(AMBER),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Open site").size(11.5).color(MUTED))
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        state
+                            .actions
+                            .push(Action::OpenUrl(portwatch::SITE_URL.to_string()));
+                    }
+                    if ui
+                        .add_enabled(
+                            !loading,
+                            egui::Button::new(
+                                RichText::new(if loading { "Refreshing..." } else { "Refresh" })
+                                    .size(11.5)
+                                    .color(MUTED),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        state.actions.push(Action::PortwatchRefresh);
+                    }
+                    if cached_only && state.portwatch.is_some() {
+                        ui.label(RichText::new("cached copy").size(11.0).color(MUTED));
+                    }
+                });
+            });
+            if let Some(line) = &news_line {
+                ui.add_space(2.0);
+                ui.label(RichText::new(line).size(12.0).color(MUTED));
+            }
+            for alert in &alerts {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&alert.text).size(12.0).color(AMBER));
+                    if let Some(url) = &alert.url {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Details").size(11.5).color(MUTED))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            state.actions.push(Action::OpenUrl(url.clone()));
+                        }
+                    }
+                });
+            }
+        });
+}
+
+fn draw_mods(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: &Build) {
+    let values = core.values(&build.id);
+    let pw_id = model::portwatch_id(build, &values);
+    let build_id = build.id.clone();
+
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [200.0, 26.0],
+            TextEdit::singleline(&mut state.mods_query).hint_text("Search mods"),
+        );
+        let scope_label = if state.mods_all_builds {
+            "All builds"
+        } else {
+            build.name.as_str()
+        };
+        egui::ComboBox::from_id_salt("mods-scope")
+            .width(120.0)
+            .selected_text(scope_label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.mods_all_builds, false, "This build");
+                ui.selectable_value(&mut state.mods_all_builds, true, "All builds");
+            });
+        egui::ComboBox::from_id_salt("mods-sort")
+            .width(110.0)
+            .selected_text(state.mods_sort.label())
+            .show_ui(ui, |ui| {
+                for sort in [
+                    ModSort::Trending,
+                    ModSort::Stars,
+                    ModSort::Recent,
+                    ModSort::Name,
+                ] {
+                    ui.selectable_value(&mut state.mods_sort, sort, sort.label());
+                }
+            });
+        if ui
+            .add_enabled(
+                !state.portwatch_loading,
+                egui::Button::new(
+                    RichText::new(if state.portwatch_loading {
+                        "Refreshing..."
+                    } else {
+                        "Refresh"
+                    })
+                    .size(12.0)
+                    .color(MUTED),
+                ),
+            )
+            .clicked()
+        {
+            state.actions.push(Action::PortwatchRefresh);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Open mods page").size(11.5).color(MUTED))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                state
+                    .actions
+                    .push(Action::OpenUrl(portwatch::MODS_URL.to_string()));
+            }
+        });
+    });
+
+    if !state.mods_all_builds && pw_id.is_empty() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "No PortWatch build id is set for {}. Set one under Options or switch to All builds.",
+                build.name
+            ))
+            .size(12.0)
+            .color(AMBER),
+        );
+    }
+
+    let mut pending: Vec<Action> = Vec::new();
+
+    match state.portwatch.as_ref() {
+        Some(snapshot) => {
+            let updated = portwatch::short_date(&snapshot.mods.updated);
+            let total = snapshot.mods.mods.len();
+            let mut line = format!("{total} mods, updated {updated}");
+            if let Some(err) = &state.portwatch_error {
+                line.push_str(&format!(" (cached: {})", truncate(err, 60)));
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(line).size(11.5).color(MUTED));
+        }
+        None => {
+            ui.add_space(4.0);
+            if state.portwatch_loading {
+                ui.label(
+                    RichText::new("Loading mods from portwatch-vi.xyz...")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            } else if let Some(err) = &state.portwatch_error {
+                ui.label(
+                    RichText::new(format!("PortWatch unavailable: {err}"))
+                        .size(12.0)
+                        .color(AMBER),
+                );
+            } else {
+                ui.label(
+                    RichText::new("No PortWatch data yet.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            }
+        }
+    }
+
+    let installed_here: Vec<portwatch::InstalledMod> = state
+        .installed
+        .for_build(&build_id)
+        .into_iter()
+        .cloned()
+        .collect();
+    if !installed_here.is_empty() {
+        ui.add_space(10.0);
+        hairline(ui);
+        ui.add_space(10.0);
+        group_title(ui, "Installed in this build");
+        for entry in &installed_here {
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&entry.name).size(13.0).color(TEXT));
+                        ui.label(RichText::new(&entry.tag).size(11.5).color(MUTED));
+                        ui.label(
+                            RichText::new(format!("{} files", entry.files.len()))
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Uninstall").size(11.5).color(MUTED),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                pending.push(Action::UninstallMod {
+                                    mod_id: entry.mod_id.clone(),
+                                    build_id: build_id.clone(),
+                                });
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(truncate(&entry.target, 90))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    if state.portwatch.is_none() {
+        state.actions.extend(pending);
+        return;
+    }
+
+    ui.add_space(10.0);
+    hairline(ui);
+    ui.add_space(10.0);
+
+    let query = state.mods_query.clone();
+    let all_builds = state.mods_all_builds;
+    let sort = state.mods_sort;
+    let installing = state.installing_mod.clone();
+
+    let Some(snapshot) = state.portwatch.as_ref() else {
+        state.actions.extend(pending);
+        return;
+    };
+    let mut matching: Vec<&portwatch::ModEntry> = snapshot
+        .mods
+        .mods
+        .iter()
+        .filter(|entry| {
+            if !all_builds && !pw_id.is_empty() && entry.works_on(&pw_id).is_none() {
+                return false;
+            }
+            entry.matches(&query)
+        })
+        .collect();
+    match sort {
+        ModSort::Trending => matching.sort_by(|a, b| {
+            b.trending
+                .cmp(&a.trending)
+                .then(b.stars().cmp(&a.stars()))
+                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+        ModSort::Stars => matching.sort_by(|a, b| {
+            b.stars()
+                .cmp(&a.stars())
+                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+        ModSort::Recent => matching.sort_by(|a, b| {
+            b.gh.pushed_at
+                .as_deref()
+                .unwrap_or("")
+                .cmp(a.gh.pushed_at.as_deref().unwrap_or(""))
+                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+        ModSort::Name => matching.sort_by_key(|a| a.name.to_lowercase()),
+    }
+    let total_matching = matching.len();
+    let shown = matching.len().min(80);
+    let busy = installing.is_some() || state.install_plan.is_some();
+    for entry in matching.iter().take(shown) {
+        draw_mod_card(
+            ui,
+            entry,
+            &pw_id,
+            all_builds,
+            state.installed.has(&entry.id, &build_id),
+            installing.as_deref() == Some(entry.id.as_str()),
+            busy,
+            &mut pending,
+        );
+    }
+    if total_matching > shown {
+        ui.label(
+            RichText::new(format!(
+                "Showing {shown} of {total_matching} matching mods. Refine the search to see more."
+            ))
+            .size(11.5)
+            .color(MUTED),
+        );
+    } else if total_matching == 0 {
+        ui.label(
+            RichText::new("No mods match this filter.")
+                .size(12.0)
+                .color(MUTED),
+        );
+    }
+    state.actions.extend(pending);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mod_card(
+    ui: &mut egui::Ui,
+    entry: &portwatch::ModEntry,
+    pw_id: &str,
+    all_builds: bool,
+    installed: bool,
+    installing: bool,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&entry.name).size(13.5).color(TEXT));
+                ui.label(RichText::new(&entry.category).size(11.0).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if installed {
+                        ui.label(RichText::new("Installed").size(11.5).color(ACCENT));
+                    } else if installing {
+                        ui.label(RichText::new("Downloading...").size(11.5).color(AMBER));
+                    } else if ui
+                        .add_enabled(
+                            !busy && !entry.repo.trim().is_empty(),
+                            egui::Button::new(RichText::new("Install").size(12.0).color(TEXT))
+                                .fill(RAISED)
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::InstallMod {
+                            mod_id: entry.id.clone(),
+                            name: entry.name.clone(),
+                            repo: entry.repo.clone(),
+                        });
+                    }
+                    if !entry.repo.trim().is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("Repo").size(11.5).color(MUTED))
+                                    .frame(false),
+                            )
+                            .clicked()
+                    {
+                        actions.push(Action::OpenUrl(portwatch::repo_url(&entry.repo)));
+                    }
+                    if entry.release_tag().is_some()
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(entry.release_tag().unwrap_or(""))
+                                        .size(11.5)
+                                        .color(MUTED),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                    {
+                        actions.push(Action::OpenUrl(portwatch::release_page_url(&entry.repo)));
+                    }
+                });
+            });
+            let description = entry.description();
+            if !description.trim().is_empty() {
+                ui.label(
+                    RichText::new(truncate(description, 190))
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            }
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let works_text = if all_builds || pw_id.is_empty() {
+                    if entry.works.is_empty() {
+                        "no tested builds".to_string()
+                    } else {
+                        format!(
+                            "works: {}",
+                            entry
+                                .works
+                                .iter()
+                                .take(4)
+                                .map(|works| format!("{} {}/{}", works.name, works.yes, works.n))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                } else {
+                    match entry.works_on(pw_id) {
+                        Some(works) => format!("works on {pw_id} {}/{}", works.yes, works.n),
+                        None => "not tested on this build".to_string(),
+                    }
+                };
+                let works_color =
+                    if !all_builds && !pw_id.is_empty() && entry.works_on(pw_id).is_none() {
+                        AMBER
+                    } else {
+                        MUTED
+                    };
+                ui.label(RichText::new(works_text).size(11.0).color(works_color));
+                ui.label(
+                    RichText::new(format!("{} stars", entry.stars()))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                if let Some(licence) = entry.gh.licence.as_deref() {
+                    ui.label(RichText::new(licence).size(11.0).color(MUTED));
+                }
+                if let Some(pushed) = entry.gh.pushed_at.as_deref() {
+                    let pushed = portwatch::short_date(pushed);
+                    if !pushed.is_empty() {
+                        ui.label(
+                            RichText::new(format!("active {pushed}"))
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    }
+                }
+            });
+        });
     ui.add_space(6.0);
 }
 
@@ -847,6 +1423,18 @@ fn draw_options(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: 
             ui.add_sized(
                 [width, 26.0],
                 TextEdit::singleline(&mut vals.extra_env).hint_text("One KEY=value per line"),
+            );
+            ui.end_row();
+            ui.label(RichText::new("PortWatch id").size(12.0).color(MUTED));
+            ui.add_sized(
+                [width, 26.0],
+                TextEdit::singleline(&mut vals.portwatch_id).hint_text(
+                    if build.portwatch.trim().is_empty() {
+                        "e.g. vodka, cnf, larp-amd"
+                    } else {
+                        "Override the registry PortWatch build id"
+                    },
+                ),
             );
             ui.end_row();
         });
@@ -1423,5 +2011,115 @@ fn draw_add_build(ctx: &egui::Context, state: &mut UiState) {
         });
     } else if cancel {
         state.add_build = None;
+    }
+}
+
+fn draw_install(ctx: &egui::Context, state: &mut UiState) {
+    let Some(plan) = state.install_plan.clone() else {
+        return;
+    };
+    let mut confirm = false;
+    let mut cancel = false;
+    let mut browse = false;
+    let target_path = if state.install_target.trim().is_empty() {
+        PathBuf::new()
+    } else {
+        model::expand(&state.install_target)
+    };
+    let existing = if target_path.as_os_str().is_empty() {
+        Vec::new()
+    } else {
+        portwatch::conflicts(&plan, &target_path)
+    };
+    egui::Window::new("Install mod")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(520.0);
+            ui.label(RichText::new(&plan.name).size(15.0).color(TEXT));
+            ui.label(
+                RichText::new(format!(
+                    "{}  {}  {} files  {}",
+                    plan.repo,
+                    plan.tag,
+                    plan.files.len(),
+                    util::human_size(plan.asset_size)
+                ))
+                .size(11.5)
+                .color(MUTED),
+            );
+            ui.add_space(8.0);
+            ui.label(RichText::new("Target folder").size(12.0).color(MUTED));
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 90.0).max(200.0);
+                ui.add_sized(
+                    [width, 26.0],
+                    TextEdit::singleline(&mut state.install_target),
+                );
+                if ui.button("Folder...").clicked() {
+                    browse = true;
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} files: {}",
+                    plan.files.len(),
+                    truncate(&plan.files.join(", "), 140)
+                ))
+                .size(11.5)
+                .color(MUTED),
+            );
+            if !existing.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} of these files already exist in the target and will be replaced: {}",
+                        existing.len(),
+                        truncate(&existing.join(", "), 120)
+                    ))
+                    .size(11.5)
+                    .color(AMBER),
+                );
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Uninstall removes only the files recorded by Lucid.")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !state.install_target.trim().is_empty(),
+                        egui::Button::new("Install"),
+                    )
+                    .clicked()
+                {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if browse {
+        let start = if target_path.is_dir() {
+            target_path
+        } else {
+            model::home_dir()
+        };
+        if let Some(path) = util::pick_folder(&start) {
+            state.install_target = path;
+        }
+    }
+    if confirm {
+        state.actions.push(Action::ConfirmInstall {
+            target: state.install_target.clone(),
+        });
+    } else if cancel {
+        state.actions.push(Action::CancelInstall);
     }
 }

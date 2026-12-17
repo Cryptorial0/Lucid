@@ -9,6 +9,7 @@
 
 mod drpc;
 mod model;
+mod portwatch;
 mod saves;
 mod ui;
 mod updater;
@@ -53,6 +54,10 @@ pub enum Event {
     RestoreDone(Result<Option<PathBuf>, String>),
     DrpcActive(bool),
     GithubBuild(Result<ui::AddBuildDraft, String>),
+    PortwatchLoaded(Result<portwatch::LoadResult, String>),
+    ModPrepared(Result<portwatch::InstallPlan, String>),
+    ModInstalled(Result<portwatch::InstalledMod, String>),
+    ModUninstalled(Result<usize, String>),
 }
 
 pub enum CheckOutcome {
@@ -356,6 +361,7 @@ struct App {
     rx: Receiver<Event>,
     ctx: egui::Context,
     _lock: File,
+    portwatch_last_attempt: Option<Instant>,
 }
 
 impl App {
@@ -372,6 +378,7 @@ impl App {
         for warning in &core.warnings {
             ui.push_log(warning);
         }
+        let portwatch_dir = core.data_dir.join("portwatch");
         let mut app = Self {
             core,
             ui,
@@ -379,9 +386,12 @@ impl App {
             rx,
             ctx,
             _lock: lock,
+            portwatch_last_attempt: None,
         };
+        app.ui.installed = portwatch::read_installed(&portwatch::installed_path(&portwatch_dir));
         app.refresh_meta();
         app.request_saves_info();
+        app.refresh_portwatch(false);
         app.ui.pending_launch = auto_launch;
         if app.core.settings.drpc {
             app.start_drpc();
@@ -436,6 +446,124 @@ impl App {
         std::thread::spawn(move || {
             let info = saves::info(&saves_dir, &backups_dir);
             let _ = tx.send(Event::SavesInfo(info));
+            ctx.request_repaint();
+        });
+    }
+
+    fn portwatch_dir(&self) -> PathBuf {
+        self.core.data_dir.join("portwatch")
+    }
+
+    fn refresh_portwatch(&mut self, force: bool) {
+        if self.ui.portwatch_loading {
+            return;
+        }
+        self.ui.portwatch_loading = true;
+        self.portwatch_last_attempt = Some(Instant::now());
+        if force {
+            self.ui.status = "Refreshing PortWatch...".to_string();
+        }
+        let dir = self.portwatch_dir();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = portwatch::load(&dir, force);
+            let _ = tx.send(Event::PortwatchLoaded(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn maybe_refresh_portwatch(&mut self) {
+        if self.ui.portwatch_loading {
+            return;
+        }
+        let stale = match &self.ui.portwatch {
+            Some(snapshot) => util::now_epoch() - snapshot.fetched_at >= portwatch::TTL_SECS,
+            None => true,
+        };
+        if !stale {
+            return;
+        }
+        if let Some(last) = self.portwatch_last_attempt {
+            if last.elapsed().as_secs() < 60 {
+                return;
+            }
+        }
+        self.refresh_portwatch(false);
+    }
+
+    fn start_install(&mut self, mod_id: String, name: String, repo: String) {
+        if self.ui.running {
+            self.show_alert("Busy", "Stop the game before installing mods.");
+            return;
+        }
+        if self.ui.installing_mod.is_some() {
+            self.show_alert("Busy", "A mod download is already in progress.");
+            return;
+        }
+        let Some(build) = self.core.active_build().cloned() else {
+            return;
+        };
+        let values = self.core.values(&build.id);
+        let target = model::build_path(&build, &values).join("mods");
+        let dir = self.portwatch_dir();
+        let build_id = build.id.clone();
+        self.ui.installing_mod = Some(mod_id.clone());
+        self.ui.status = format!("Downloading {name}...");
+        self.ui
+            .push_log(format!("[mods] Downloading {name} from {repo}"));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result =
+                portwatch::prepare_install(&dir, &mod_id, &name, &repo, &build_id, &target);
+            let _ = tx.send(Event::ModPrepared(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn confirm_install(&mut self, target: String) {
+        let Some(plan) = self.ui.install_plan.take() else {
+            return;
+        };
+        let target = model::expand(&target);
+        let installed_path = portwatch::installed_path(&self.portwatch_dir());
+        self.ui.status = format!("Installing {}...", plan.name);
+        self.ui.push_log(format!(
+            "[mods] Installing {} {} into {}",
+            plan.name,
+            plan.tag,
+            target.display()
+        ));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = portwatch::apply_install(&plan, &target, &installed_path);
+            let _ = tx.send(Event::ModInstalled(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn cancel_install(&mut self) {
+        if let Some(plan) = self.ui.install_plan.take() {
+            let _ = fs::remove_dir_all(&plan.staging);
+        }
+        self.ui.install_target.clear();
+        self.ui.status = "Install cancelled".to_string();
+    }
+
+    fn uninstall_mod(&mut self, mod_id: String, build_id: String) {
+        if self.ui.running {
+            self.show_alert("Busy", "Stop the game before changing mods.");
+            return;
+        }
+        let installed_path = portwatch::installed_path(&self.portwatch_dir());
+        self.ui.status = "Removing mod files...".to_string();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = portwatch::uninstall(&installed_path, &mod_id, &build_id);
+            let _ = tx.send(Event::ModUninstalled(result));
             ctx.request_repaint();
         });
     }
@@ -591,6 +719,79 @@ impl App {
                         self.show_alert("Cannot fetch build", err);
                     }
                 },
+                Event::PortwatchLoaded(result) => {
+                    self.ui.portwatch_loading = false;
+                    match result {
+                        Ok(loaded) => {
+                            if loaded.warning.is_none() && !loaded.from_cache {
+                                self.ui.push_log(format!(
+                                    "[portwatch] Updated: {} mods, {} builds",
+                                    loaded.snapshot.mods.mods.len(),
+                                    loaded.snapshot.community.builds.len()
+                                ));
+                            }
+                            if let Some(warning) = loaded.warning {
+                                self.ui.push_log(format!("[portwatch] {warning}"));
+                                self.ui.portwatch_error = Some(warning);
+                            } else {
+                                self.ui.portwatch_error = None;
+                            }
+                            self.ui.portwatch = Some(loaded.snapshot);
+                        }
+                        Err(err) => {
+                            self.ui.portwatch_error = Some(err.clone());
+                            self.ui.push_log(format!("[portwatch] {err}"));
+                        }
+                    }
+                }
+                Event::ModPrepared(result) => match result {
+                    Ok(plan) => {
+                        self.ui.installing_mod = None;
+                        self.ui.status = format!("Ready to install {} {}", plan.name, plan.tag);
+                        self.ui.install_target = plan.target.to_string_lossy().into_owned();
+                        self.ui.install_plan = Some(plan);
+                    }
+                    Err(err) => {
+                        self.ui.installing_mod = None;
+                        self.ui.status = "Mod download failed".to_string();
+                        self.ui.push_log(format!("[mods] {err}"));
+                        self.show_alert("Mod download failed", err);
+                    }
+                },
+                Event::ModInstalled(result) => match result {
+                    Ok(entry) => {
+                        let path = portwatch::installed_path(&self.portwatch_dir());
+                        self.ui.installed = portwatch::read_installed(&path);
+                        self.ui.install_target.clear();
+                        self.ui.status = format!("Installed {} {}", entry.name, entry.tag);
+                        self.ui.push_log(format!(
+                            "[mods] Installed {} {} ({} files) into {}",
+                            entry.name,
+                            entry.tag,
+                            entry.files.len(),
+                            entry.target
+                        ));
+                    }
+                    Err(err) => {
+                        self.ui.status = "Mod install failed".to_string();
+                        self.ui.push_log(format!("[mods] {err}"));
+                        self.show_alert("Mod install failed", err);
+                    }
+                },
+                Event::ModUninstalled(result) => match result {
+                    Ok(removed) => {
+                        let path = portwatch::installed_path(&self.portwatch_dir());
+                        self.ui.installed = portwatch::read_installed(&path);
+                        self.ui.status = format!("Removed {removed} mod files");
+                        self.ui
+                            .push_log(format!("[mods] Removed {removed} installed files"));
+                    }
+                    Err(err) => {
+                        self.ui.status = "Uninstall failed".to_string();
+                        self.ui.push_log(format!("[mods] {err}"));
+                        self.show_alert("Uninstall failed", err);
+                    }
+                },
             }
         }
     }
@@ -656,6 +857,16 @@ impl App {
                 self.ui.saves_info_pending = false;
                 self.request_saves_info();
             }
+            Action::OpenUrl(url) => {
+                if let Err(err) = util::open_path(Path::new(&url)) {
+                    self.show_alert("Cannot open link", err);
+                }
+            }
+            Action::PortwatchRefresh => self.refresh_portwatch(true),
+            Action::InstallMod { mod_id, name, repo } => self.start_install(mod_id, name, repo),
+            Action::CancelInstall => self.cancel_install(),
+            Action::ConfirmInstall { target } => self.confirm_install(target),
+            Action::UninstallMod { mod_id, build_id } => self.uninstall_mod(mod_id, build_id),
         }
     }
 
@@ -1142,6 +1353,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.maybe_refresh_portwatch();
         ui::draw(ctx, &mut self.core, &mut self.ui);
         let actions = std::mem::take(&mut self.ui.actions);
         for action in actions {

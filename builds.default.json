@@ -8,6 +8,7 @@
       "path": "~/Downloads/Compressed/Larp",
       "linux_dir": "linux",
       "exe_hint": "larp.exe",
+      "portwatch": "cnf",
       "prefix_default": "~/.local/share/larp/pfx",
       "env": {
         "LARP_LINUX_DLSS_DIR": "~/.local/share/larp/dlss"
@@ -38,6 +39,7 @@
       "path": "~/Downloads/Compressed/Larp-amd",
       "linux_dir": "linux",
       "exe_hint": "larp.exe",
+      "portwatch": "larp-amd",
       "prefix_default": "~/.local/share/larp/pfx",
       "env": {
         "LARP_LINUX_GPU": "amd",
@@ -68,6 +70,7 @@
       "path": "~/Downloads/Compressed/Vodka",
       "linux_dir": "linux",
       "exe_hint": "vodka.exe",
+      "portwatch": "vodka",
       "runner_env": "VODKA_RUNNER",
       "runners": ["proton", "wine"],
       "prefix_default": "~/.local/share/vodka/proton",
@@ -104,6 +107,7 @@
       "path": "~/Downloads/Compressed/Kovak",
       "linux_dir": "linux",
       "exe_hint": "kovak.exe",
+      "portwatch": "",
       "env_prefix": "KOVAK",
       "runner_env": "KOVAK_RUNNER",
       "runners": ["proton", "wine"],

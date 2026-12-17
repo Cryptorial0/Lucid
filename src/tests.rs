@@ -71,6 +71,7 @@ fn values(options: BTreeMap<String, Value>, extra_env: &str) -> BuildValues {
         extra_args: String::new(),
         extra_env: extra_env.to_string(),
         installed_tag: String::new(),
+        portwatch_id: String::new(),
     }
 }
 
@@ -698,6 +699,60 @@ fn ui_settings_tab_renders() {
 
     state.sidebar_collapsed = true;
     let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+}
+
+#[test]
+fn ui_mods_tab_renders() {
+    let temp = temp("ui-mods");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    core.settings.current_build = "vodka".to_string();
+    let snapshot = crate::portwatch::parse_snapshot(
+        r#"{"updated": "2026-12-17T10:25:36.837Z", "testers": 218, "mods": [
+            {"id": "vice-patch", "name": "Vice Patch", "repo": "HexAbyss/vice-patch", "category": "fixes",
+             "gh": {"description": "Fixes and small additions for GTA VI on Vodka", "stars": 7, "licence": "MIT",
+                    "pushedAt": "2026-12-17T08:45:06Z", "release": {"tag": "v0.1.0-alpha", "at": "2026-12-17T08:45:06Z"}},
+             "works": [{"build": "vodka", "name": "vodka", "yes": 1, "n": 1, "dev": true}]}
+        ]}"#,
+        r#"{"updated": "2026-12-17T09:17:29Z", "exe": {"status": "released", "releasedAt": "2026-11-23T14:36:00Z"},
+            "news": [{"id": "n1", "date": "2026-12-11", "category": "Takedown", "title": "Take-Two notice", "dek": "Cloudflare notice"}],
+            "nukedBuilds": [], "dmca": []}"#,
+        r#"{"updated": "2026-12-17T10:00:00Z", "builds": {}}"#,
+        util::now_epoch(),
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    let mut state = ui::UiState::new(&ctx);
+    state.portwatch = Some(snapshot);
+    state.tab = ui::Tab::Mods;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1100.0, 860.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+
+    state.install_plan = Some(crate::portwatch::InstallPlan {
+        mod_id: "vice-patch".to_string(),
+        name: "Vice Patch".to_string(),
+        repo: "HexAbyss/vice-patch".to_string(),
+        tag: "v0.1.0-alpha".to_string(),
+        asset_name: "vice-patch.zip".to_string(),
+        asset_size: 2048,
+        staging: temp.path.join("staging"),
+        content: temp.path.join("content"),
+        files: vec!["vice-patch.asi".to_string()],
+        build_id: "vodka".to_string(),
+        target: temp.path.join("mods"),
+    });
+    state.install_target = temp.path.join("mods").to_string_lossy().into_owned();
+    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
 }
 
 #[test]
