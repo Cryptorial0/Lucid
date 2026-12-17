@@ -290,8 +290,8 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
     }
 
     let view_target = if state.show_settings { 1.0 } else { 0.0 };
-    let view_pos = ctx.animate_value_with_time(egui::Id::new("view-fade"), view_target, 0.18);
-    let view_alpha = (1.0 - (view_pos - view_target).abs()).clamp(0.35, 1.0);
+    let view_pos = ctx.animate_value_with_time(egui::Id::new("view-fade"), view_target, 0.26);
+    let view_alpha = (1.0 - (view_pos - view_target).abs()).clamp(0.15, 1.0);
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
@@ -333,7 +333,7 @@ fn draw_header(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 ui.ctx(),
                 egui::Id::new("status-running"),
                 state.running,
-                0.22,
+                0.3,
             );
             let label = if state.running { "Running" } else { "Idle" };
             ui.label(
@@ -357,7 +357,7 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             ui.ctx(),
             egui::Id::new(("rail-sel", build.id.as_str())),
             selected,
-            0.16,
+            0.24,
         );
         let values = core.values(&build.id);
         let version = model::build_version(build, &values);
@@ -428,7 +428,7 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             ui.ctx(),
             egui::Id::new(("rail-hover", build.id.as_str())),
             response.hovered() && !selected,
-            0.14,
+            0.18,
         );
         if hover_t > 0.01 {
             ui.painter().rect_stroke(
@@ -452,7 +452,7 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             ui.ctx(),
             egui::Id::new("rail-settings"),
             settings_selected,
-            0.16,
+            0.24,
         );
         if ui
             .add_sized(
@@ -568,8 +568,9 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     hairline(ui);
     ui.add_space(10.0);
 
-    // Underline tabs.
+    // Underline tabs. One indicator slides between the tab centres.
     ui.horizontal(|ui| {
+        let mut underline: Option<(f32, f32, f32)> = None;
         for (tab, label) in [
             (Tab::Play, "Overview"),
             (Tab::Options, "Options"),
@@ -580,7 +581,7 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 ui.ctx(),
                 egui::Id::new(("tab-indicator", label)),
                 selected,
-                0.16,
+                0.24,
             );
             let resp = ui.add(
                 egui::Button::new(
@@ -590,23 +591,30 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 )
                 .frame(false),
             );
-            if sel_t > 0.01 {
-                let r = resp.rect;
-                let full = egui::Rect::from_min_max(
-                    egui::pos2(r.left(), r.bottom() + 4.0),
-                    egui::pos2(r.right(), r.bottom() + 6.0),
-                );
-                let width = (full.width() * (0.6 + 0.4 * sel_t)).max(2.0);
-                ui.painter().rect_filled(
-                    egui::Rect::from_center_size(full.center(), egui::vec2(width, 2.0)),
-                    CornerRadius::ZERO,
-                    with_alpha(ACCENT, sel_t),
-                );
+            if selected {
+                underline = Some((
+                    resp.rect.center().x,
+                    resp.rect.width(),
+                    resp.rect.bottom() + 5.0,
+                ));
             }
             if resp.clicked() {
                 state.tab = tab;
             }
             ui.add_space(18.0);
+        }
+        if let Some((target_x, target_w, y)) = underline {
+            let x =
+                ui.ctx()
+                    .animate_value_with_time(egui::Id::new("tab-underline-x"), target_x, 0.24);
+            let w =
+                ui.ctx()
+                    .animate_value_with_time(egui::Id::new("tab-underline-w"), target_w, 0.24);
+            ui.painter().rect_filled(
+                egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(w.max(2.0), 2.0)),
+                CornerRadius::ZERO,
+                ACCENT,
+            );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -626,7 +634,7 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         ui.ctx(),
         egui::Id::new("output-drawer"),
         state.log_open,
-        0.18,
+        0.26,
     );
     let log_height = 210.0 * log_t;
     let reserved = log_height + 40.0;
@@ -638,8 +646,9 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     };
     let tab_pos = ui
         .ctx()
-        .animate_value_with_time(egui::Id::new("tab-fade"), tab_index, 0.16);
-    let tab_alpha = (1.0 - (tab_pos - tab_index).abs()).clamp(0.3, 1.0);
+        .animate_value_with_time(egui::Id::new("tab-fade"), tab_index, 0.26);
+    let tab_alpha = (1.0 - (tab_pos - tab_index).abs()).clamp(0.2, 1.0);
+    ui.add_space(8.0 * (1.0 - tab_alpha));
 
     egui::ScrollArea::vertical()
         .id_salt("tab-scroll")
@@ -1127,7 +1136,7 @@ fn draw_splash(ui: &mut egui::Ui, state: &mut UiState) {
         .splash_started
         .map(|started| started.elapsed().as_secs_f32())
         .unwrap_or(1.0);
-    let fade = (elapsed / 0.22).clamp(0.0, 1.0);
+    let fade = (elapsed / 0.45).clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - fade).powi(3);
     let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (ease * 255.0).round() as u8);
     let mut image_bottom = rect.center().y;
@@ -1137,7 +1146,7 @@ fn draw_splash(ui: &mut egui::Ui, state: &mut UiState) {
             let scale = ((rect.width() * 0.72) / size.x)
                 .min((rect.height() * 0.70) / size.y)
                 .min(1.0)
-                * (0.965 + 0.035 * ease);
+                * (0.94 + 0.06 * ease);
             let draw_size = size * scale;
             let image_rect =
                 egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 12.0), draw_size);
