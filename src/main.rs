@@ -30,9 +30,10 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use eframe::egui;
+use egui::Color32;
 use ui::{Action, Alert, BuildMeta, UiState};
 
-const APP_NAME: &str = "VI Launcher";
+pub const APP_NAME: &str = "VI Launcher";
 const DEFAULT_REGISTRY: &str = include_str!("../builds.default.json");
 const FIRST_FRAME_MARKER: &str = "swap chain: presenting to a window";
 const GAME_EXE_NAME: &str = "game_scarlett_master.exe";
@@ -1166,24 +1167,29 @@ impl eframe::App for App {
 
 fn apply_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(12, 12, 18);
-    visuals.window_fill = egui::Color32::from_rgb(18, 18, 24);
-    visuals.extreme_bg_color = egui::Color32::from_rgba_unmultiplied(10, 10, 16, 225);
-    visuals.faint_bg_color = egui::Color32::from_rgba_unmultiplied(24, 24, 32, 160);
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgba_unmultiplied(24, 24, 32, 215);
-    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgba_unmultiplied(24, 24, 32, 215);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgba_unmultiplied(48, 48, 68, 235);
-    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgba_unmultiplied(48, 48, 68, 235);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgba_unmultiplied(60, 60, 84, 240);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(62, 86, 130);
-    visuals.window_stroke = egui::Stroke::new(
-        1.0_f32,
-        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40),
-    );
+    visuals.panel_fill = ui::BG;
+    visuals.window_fill = ui::CARD;
+    visuals.extreme_bg_color = Color32::from_rgba_unmultiplied(10, 8, 16, 235);
+    visuals.faint_bg_color = Color32::from_rgba_unmultiplied(26, 22, 40, 160);
+    visuals.override_text_color = Some(ui::TEXT);
+    visuals.widgets.inactive.bg_fill = ui::CARD;
+    visuals.widgets.inactive.weak_bg_fill = ui::CARD;
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 46, 136, 40);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 46, 136, 40);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
+    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 46, 136, 70);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, ui::MUTED);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 46, 136, 90);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ui::PINK);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, ui::CARD_BORDER);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(9.0, 4.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        style.spacing.window_margin = egui::Margin::same(14);
     });
 }
 

@@ -560,6 +560,14 @@ fn ui_lays_out_without_a_window() {
     };
     let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
 
+    state.tab = ui::Tab::Options;
+    state.log_open = true;
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.tab = ui::Tab::Saves;
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.tab = ui::Tab::Play;
+    state.log_open = false;
+
     state.splash = true;
     state.splash_started = Some(std::time::Instant::now());
     let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));

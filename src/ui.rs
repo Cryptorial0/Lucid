@@ -1,5 +1,5 @@
-//! The entire window: background, build selection, generated option form,
-//! shared saves controls, log and the modal dialogs.
+//! The entire window: header, build sidebar, per-build tabs, settings page,
+//! log drawer and the modal dialogs. Vice-neon theme.
 
 use crate::model::{self, Build, BuildOption, BuildValues};
 use crate::saves::BackupEntry;
@@ -19,6 +19,23 @@ use std::time::{Duration, Instant};
 
 pub const SPLASH_BYTES: &[u8] = include_bytes!("../splash.png");
 pub const BG_BYTES: &[u8] = include_bytes!("../launcher-bg.jpg");
+
+// Vice-neon palette.
+pub const BG: Color32 = Color32::from_rgb(13, 11, 20);
+pub const CARD: Color32 = Color32::from_rgba_unmultiplied_const(26, 22, 40, 235);
+pub const CARD_BORDER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
+pub const PINK: Color32 = Color32::from_rgb(255, 46, 136);
+pub const TEAL: Color32 = Color32::from_rgb(34, 211, 238);
+pub const TEXT: Color32 = Color32::from_rgb(242, 240, 247);
+pub const MUTED: Color32 = Color32::from_rgb(154, 151, 168);
+pub const DANGER: Color32 = Color32::from_rgb(255, 107, 107);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Play,
+    Options,
+    Saves,
+}
 
 #[derive(Clone, Debug)]
 pub struct BuildMeta {
@@ -113,6 +130,8 @@ pub struct UiState {
     pub pending_launch: bool,
     pub sidebar_collapsed: bool,
     pub show_settings: bool,
+    pub tab: Tab,
+    pub log_open: bool,
 }
 
 impl UiState {
@@ -142,6 +161,8 @@ impl UiState {
             pending_launch: false,
             sidebar_collapsed: false,
             show_settings: false,
+            tab: Tab::Play,
+            log_open: false,
         }
     }
 
@@ -231,40 +252,41 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
         return;
     }
 
-    egui::TopBottomPanel::top("top-bar").show(ctx, |ui| {
-        draw_top_bar(ui, state);
-    });
+    egui::TopBottomPanel::top("header")
+        .frame(
+            egui::Frame::new()
+                .fill(BG)
+                .inner_margin(Margin::symmetric(14, 10)),
+        )
+        .show(ctx, |ui| {
+            draw_header(ui, core, state);
+        });
 
     if !state.sidebar_collapsed {
         egui::SidePanel::left("sidebar")
             .resizable(true)
-            .default_width(170.0)
-            .width_range(130.0..=280.0)
+            .default_width(200.0)
+            .width_range(170.0..=300.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(17, 14, 26))
+                    .inner_margin(Margin::same(10)),
+            )
             .show(ctx, |ui| {
                 draw_sidebar(ui, core, state);
             });
     }
 
-    egui::CentralPanel::default().show(ctx, |ui| {
-        paint_background(ui, state);
-
-        let reserved = 200.0;
-        let form_height = (ui.available_height() - reserved).max(220.0);
-        egui::ScrollArea::vertical()
-            .id_salt("form-scroll")
-            .max_height(form_height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if state.show_settings {
-                    draw_settings(ui, core, state);
-                } else {
-                    draw_form(ui, core, state);
-                }
-            });
-
-        ui.add_space(6.0);
-        draw_log(ui, state);
-    });
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(14)))
+        .show(ctx, |ui| {
+            paint_background(ui, state);
+            if state.show_settings {
+                draw_settings(ui, core, state);
+            } else {
+                draw_build_area(ui, core, state);
+            }
+        });
 
     draw_alert(ctx, state);
     draw_update(ctx, state);
@@ -272,234 +294,232 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
     draw_add_build(ctx, state);
 }
 
-fn draw_top_bar(ui: &mut egui::Ui, state: &mut UiState) {
+fn draw_header(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     ui.horizontal(|ui| {
-        let toggle_label = if state.sidebar_collapsed {
-            "Show Sidebar"
+        let toggle = if state.sidebar_collapsed {
+            "Show"
         } else {
-            "Hide Sidebar"
+            "Hide"
         };
-        if ui.button(toggle_label).clicked() {
+        if ui
+            .add(egui::Button::new(RichText::new(toggle).color(MUTED)).fill(Color32::TRANSPARENT))
+            .clicked()
+        {
             state.sidebar_collapsed = !state.sidebar_collapsed;
         }
-        ui.label(RichText::new("VI Launcher").strong());
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(crate::APP_NAME)
+                .size(18.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new("compatibility launcher")
+                .size(11.0)
+                .color(MUTED),
+        );
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (label, color) = if state.running {
+                ("Running", TEAL)
+            } else if state.drpc_active {
+                ("RPC on", TEAL)
+            } else {
+                ("Idle", MUTED)
+            };
+            ui.label(RichText::new(label).size(11.0).color(color));
+            if let Some(build) = core.active_build() {
+                ui.label(RichText::new(&build.name).size(11.0).color(PINK));
+            }
+        });
     });
 }
 
 fn draw_sidebar(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
-    ui.add_space(4.0);
-    ui.label(RichText::new("Builds").strong());
-    ui.add_space(4.0);
+    ui.label(RichText::new("BUILDS").size(11.0).color(MUTED).strong());
+    ui.add_space(6.0);
 
     let current = core.settings.current_build.clone();
     for build in &core.builds {
-        let selected = build.id == current;
-        let response = ui.selectable_label(selected, &build.name);
+        let selected = build.id == current && !state.show_settings;
+        let values = core.values(&build.id);
+        let version = model::build_version(build, &values);
+        let run_missing = !model::build_linux_dir(build, &values)
+            .join("run.sh")
+            .is_file();
+
+        let frame = egui::Frame::new()
+            .fill(if selected {
+                Color32::from_rgba_unmultiplied(255, 46, 136, 26)
+            } else {
+                CARD
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if selected { PINK } else { CARD_BORDER },
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10));
+        let response = frame
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&build.name).strong().color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (dot, color) = if run_missing {
+                            ("missing", DANGER)
+                        } else if selected && state.running {
+                            ("running", TEAL)
+                        } else {
+                            ("ready", TEAL)
+                        };
+                        ui.label(RichText::new(dot).size(10.0).color(color));
+                    });
+                });
+                if !version.is_empty() {
+                    ui.label(RichText::new(version).size(11.0).color(MUTED));
+                }
+            })
+            .response;
+        let response = response.interact(egui::Sense::click());
         if response.clicked() && !selected {
+            state.show_settings = false;
             state.actions.push(Action::SwitchBuild(build.id.clone()));
         }
-    }
-
-    ui.add_space(6.0);
-    if ui.button("Add Build...").clicked() {
-        state.actions.push(Action::AddBuildStart);
+        ui.add_space(6.0);
     }
 
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        ui.separator();
-        let selected = state.show_settings;
-        if ui.selectable_label(selected, "Settings").clicked() {
+        ui.add_space(4.0);
+        let settings_selected = state.show_settings;
+        let frame = egui::Frame::new()
+            .fill(if settings_selected {
+                Color32::from_rgba_unmultiplied(34, 211, 238, 26)
+            } else {
+                CARD
+            })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if settings_selected { TEAL } else { CARD_BORDER },
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10));
+        let resp = frame
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Settings").color(TEXT));
+            })
+            .response
+            .interact(egui::Sense::click());
+        if resp.clicked() {
             state.show_settings = !state.show_settings;
         }
-    });
-}
-
-fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
-    ui.label(RichText::new("Settings").strong());
-    ui.add_space(6.0);
-
-    let mut mangohud = core.settings.mangohud;
-    let mut mangohud_config = core.settings.mangohud_config.clone();
-    let mut drpc = core.settings.drpc;
-    let mut backup_keep = core.settings.backup_keep;
-    let mut backup_before = core.settings.backup_before_launch;
-
-    section(ui, "Overlay", |ui| {
-        ui.checkbox(&mut mangohud, "MangoHud");
-        ui.horizontal(|ui| {
-            ui.label("Config:");
-            let width = (ui.available_width() - 10.0).max(200.0);
-            ui.add_sized(
-                [width, 22.0],
-                TextEdit::singleline(&mut mangohud_config).hint_text("fps,frametime"),
-            );
-        });
-    });
-
-    ui.add_space(8.0);
-    section(ui, "Save files", |ui| {
-        ui.horizontal(|ui| {
-            ui.label("Keep backups:");
-            ui.add(egui::DragValue::new(&mut backup_keep).range(1..=200));
-        });
-        ui.checkbox(&mut backup_before, "Backup before launch");
-    });
-
-    ui.add_space(8.0);
-    section(ui, "Integration", |ui| {
-        if ui.checkbox(&mut drpc, "Discord Rich Presence").changed() {
-            state.actions.push(Action::DrpcToggled(drpc));
+        ui.add_space(6.0);
+        if ui
+            .add_sized(
+                [ui.available_width(), 30.0],
+                egui::Button::new(RichText::new("Add build").color(TEXT)),
+            )
+            .clicked()
+        {
+            state.actions.push(Action::AddBuildStart);
         }
     });
-
-    ui.add_space(10.0);
-    if ui.button("Save Settings").clicked() {
-        state.actions.push(Action::Save);
-    }
-
-    core.settings.mangohud = mangohud;
-    core.settings.mangohud_config = mangohud_config;
-    core.settings.backup_keep = backup_keep;
-    core.settings.backup_before_launch = backup_before;
-    core.settings.drpc = drpc;
 }
 
-fn paint_background(ui: &mut egui::Ui, state: &UiState) {
-    let rect = ui.max_rect();
-    if let Some(texture) = &state.bg_tex {
-        let size = texture.size_vec2();
-        if size.x > 0.0 && size.y > 0.0 {
-            let scale = (rect.width() / size.x).max(rect.height() / size.y);
-            let draw_size = size * scale;
-            let image_rect = egui::Rect::from_center_size(rect.center(), draw_size);
-            ui.painter().image(
-                texture.id(),
-                image_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-    }
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(12, 12, 18, 178),
-    );
-}
-
-fn draw_splash(ui: &mut egui::Ui, state: &mut UiState) {
-    let rect = ui.max_rect();
-    let mut image_bottom = rect.center().y;
-    if let Some(texture) = &state.splash_tex {
-        let size = texture.size_vec2();
-        if size.x > 0.0 && size.y > 0.0 {
-            let scale = ((rect.width() * 0.72) / size.x)
-                .min((rect.height() * 0.70) / size.y)
-                .min(1.0);
-            let draw_size = size * scale;
-            let image_rect =
-                egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 12.0), draw_size);
-            ui.painter().image(
-                texture.id(),
-                image_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            image_bottom = image_rect.max.y;
-        }
-    }
-    ui.painter().text(
-        egui::pos2(rect.center().x, image_bottom + 12.0),
-        Align2::CENTER_TOP,
-        "Launching... (click to dismiss)",
-        FontId::proportional(13.0),
-        Color32::from_gray(220),
-    );
-
-    let response = ui.interact(rect, egui::Id::new("vi-splash"), egui::Sense::click());
-    if response.clicked() {
-        state.splash = false;
-        state.splash_started = None;
-    }
-    if state
-        .splash_started
-        .map(|start| start.elapsed() > Duration::from_secs(30 * 60))
-        .unwrap_or(false)
-    {
-        state.splash = false;
-        state.splash_started = None;
-    }
-    ui.ctx().request_repaint_after(Duration::from_millis(500));
-}
-
-fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(15, 15, 20, 190))
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-        ))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.label(RichText::new(title).strong());
-            ui.add_space(4.0);
-            add(ui)
-        })
-        .inner
-}
-
-fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
+fn draw_build_area(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let Some(build) = core.active_build().cloned() else {
-        ui.label("No builds in the registry.");
+        ui.label(RichText::new("No builds in the registry.").color(MUTED));
         if ui.button("Open config folder").clicked() {
             let _ = util::open_path(&core.config_dir);
         }
         return;
     };
 
-    let build_id = build.id.clone();
-    let mut game_path = core.settings.game_path.clone();
-    let mut saves_path = core.settings.saves_dir.clone();
-    let meta = state.meta.clone();
-    let protons = state.protons.clone();
-
+    // Tab row.
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&build.name).strong());
-
-        if let Some(meta) = &meta {
-            let color = if meta.run_missing {
-                Color32::from_rgb(240, 168, 168)
-            } else {
-                Color32::from_rgb(190, 190, 202)
-            };
-            let mut text = String::new();
-            if !meta.version.is_empty() {
-                text.push_str(&meta.version);
-                text.push_str("  |  ");
+        for (tab, label) in [
+            (Tab::Play, "Play"),
+            (Tab::Options, "Options"),
+            (Tab::Saves, "Saves"),
+        ] {
+            let selected = state.tab == tab;
+            let button = egui::Button::new(
+                RichText::new(label)
+                    .color(if selected { TEXT } else { MUTED })
+                    .strong(),
+            )
+            .fill(if selected { CARD } else { Color32::TRANSPARENT })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if selected { PINK } else { Color32::TRANSPARENT },
+            ))
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(button).clicked() {
+                state.tab = tab;
             }
-            text.push_str(&meta.path);
-            if meta.run_missing {
-                text.push_str("  |  run.sh missing");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Open folder").size(11.0).color(MUTED))
+                        .fill(Color32::TRANSPARENT),
+                )
+                .clicked()
+            {
+                state.actions.push(Action::OpenBuild);
             }
-            ui.label(RichText::new(text).color(color).small());
-        }
-
-        if ui.button("Open Folder").clicked() {
-            state.actions.push(Action::OpenBuild);
-        }
+        });
     });
-
     ui.add_space(8.0);
 
+    let log_height = if state.log_open { 220.0 } else { 0.0 };
+    let reserved = log_height + 46.0;
+    let content_height = (ui.available_height() - reserved).max(180.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("tab-scroll")
+        .max_height(content_height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| match state.tab {
+            Tab::Play => draw_play_tab(ui, core, state, &build),
+            Tab::Options => draw_options_tab(ui, core, state, &build),
+            Tab::Saves => draw_saves_tab(ui, core, state),
+        });
+
+    ui.add_space(6.0);
+    draw_log_drawer(ui, state);
+}
+
+fn draw_play_tab(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: &Build) {
+    let build_id = build.id.clone();
+    let mut game_path = core.settings.game_path.clone();
+    let meta = state.meta.clone();
+    let protons = state.protons.clone();
     let vals: &mut BuildValues = core.settings.builds.entry(build_id.clone()).or_default();
+
+    if let Some(meta) = &meta {
+        let color = if meta.run_missing { DANGER } else { MUTED };
+        let mut text = String::new();
+        if !meta.version.is_empty() {
+            text.push_str(&meta.version);
+            text.push_str("  |  ");
+        }
+        text.push_str(&meta.path);
+        if meta.run_missing {
+            text.push_str("  |  run.sh missing");
+        }
+        ui.label(RichText::new(text).size(11.0).color(color));
+        ui.add_space(6.0);
+    }
 
     section(ui, "Game and runner", |ui| {
         ui.horizontal(|ui| {
-            ui.label("Game exe / dir:");
+            ui.label(RichText::new("Game").color(MUTED));
             let width = (ui.available_width() - 150.0).max(120.0);
             ui.add_sized(
-                [width, 22.0],
+                [width, 24.0],
                 TextEdit::singleline(&mut game_path)
                     .hint_text("game_scarlett_master.exe or its folder"),
             );
@@ -514,7 +534,7 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         if let Some(runner_env) = build.runner_env.as_deref() {
             if !runner_env.trim().is_empty() && !build.runners.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label("Runner:");
+                    ui.label(RichText::new("Runner").color(MUTED));
                     let mut runner = if vals.runner.trim().is_empty() {
                         build.runners[0].clone()
                     } else {
@@ -531,13 +551,17 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                     if runner != vals.runner {
                         vals.runner = runner;
                     }
-                    ui.label(RichText::new(format!("via {runner_env}")).small());
+                    ui.label(
+                        RichText::new(format!("via {runner_env}"))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
                 });
             }
         }
 
         ui.horizontal(|ui| {
-            ui.label("Proton:");
+            ui.label(RichText::new("Proton").color(MUTED));
             let current_proton = if vals.proton.trim().is_empty() {
                 "(auto-detect)".to_string()
             } else {
@@ -568,10 +592,10 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         });
 
         ui.horizontal(|ui| {
-            ui.label("Wine prefix:");
+            ui.label(RichText::new("Prefix").color(MUTED));
             let width = (ui.available_width() - 70.0).max(120.0);
             ui.add_sized(
-                [width, 22.0],
+                [width, 24.0],
                 TextEdit::singleline(&mut vals.prefix).hint_text(&build.prefix_default),
             );
             if ui.button("Dir...").clicked() {
@@ -580,52 +604,133 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         });
     });
 
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        let launch = egui::Button::new(
+            RichText::new("Launch")
+                .size(16.0)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(PINK)
+        .corner_radius(CornerRadius::same(10))
+        .min_size(egui::vec2(160.0, 40.0));
+        if ui.add_enabled(!state.running, launch).clicked() {
+            state.log_open = true;
+            state.actions.push(Action::Launch);
+        }
+        if ui
+            .add_enabled(
+                state.running,
+                egui::Button::new("Stop")
+                    .fill(Color32::from_rgba_unmultiplied(255, 107, 107, 40))
+                    .corner_radius(CornerRadius::same(10))
+                    .min_size(egui::vec2(80.0, 40.0)),
+            )
+            .clicked()
+        {
+            state.actions.push(Action::Stop);
+        }
+        if ui
+            .add_enabled(
+                !state.running,
+                egui::Button::new("Dry Run").min_size(egui::vec2(90.0, 40.0)),
+            )
+            .clicked()
+        {
+            state.log_open = true;
+            state.actions.push(Action::DryRun);
+        }
+        if ui.button("Save Settings").clicked() {
+            state.actions.push(Action::Save);
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!state.running, egui::Button::new("Check Setup"))
+            .clicked()
+        {
+            state.actions.push(Action::CheckSetup);
+        }
+        let supports_install = meta.as_ref().map(|m| m.supports_install).unwrap_or(false);
+        if supports_install
+            && ui
+                .add_enabled(!state.running, egui::Button::new("Install Shader Compiler"))
+                .clicked()
+        {
+            state.actions.push(Action::InstallCompiler);
+        }
+        let has_update = meta.as_ref().map(|m| m.has_update).unwrap_or(false);
+        if ui
+            .add_enabled(
+                !state.running && has_update,
+                egui::Button::new("Update Build"),
+            )
+            .clicked()
+        {
+            state.actions.push(Action::Update);
+        }
+    });
+
+    core.settings.game_path = game_path;
+}
+
+fn draw_options_tab(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: &Build) {
+    let build_id = build.id.clone();
+    let vals: &mut BuildValues = core.settings.builds.entry(build_id.clone()).or_default();
+
     if !build.options.is_empty() {
-        ui.add_space(8.0);
         section(ui, "Build options", |ui| {
             egui::Grid::new("build-options")
                 .num_columns(2)
-                .spacing([16.0, 6.0])
+                .spacing([16.0, 8.0])
                 .show(ui, |ui| {
                     for option in &build.options {
-                        draw_option(ui, &build, vals, option, state);
+                        draw_option(ui, build, vals, option, state);
                     }
                 });
         });
+        ui.add_space(8.0);
     }
 
-    ui.add_space(8.0);
     section(ui, "Advanced (this build)", |ui| {
         egui::Grid::new("advanced-grid")
             .num_columns(2)
-            .spacing([16.0, 6.0])
+            .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Extra args:");
+                ui.label(RichText::new("Extra args").color(MUTED));
                 let width = (ui.available_width() - 10.0).max(160.0);
                 ui.add_sized(
-                    [width, 22.0],
+                    [width, 24.0],
                     TextEdit::singleline(&mut vals.extra_args)
                         .hint_text("Extra layer flags, e.g. --stream-budget 8000"),
                 );
                 ui.end_row();
-
-                ui.label("Extra env:");
+                ui.label(RichText::new("Extra env").color(MUTED));
                 ui.add_sized(
-                    [width, 22.0],
-                    TextEdit::singleline(&mut vals.extra_env)
-                        .hint_text("One KEY=value, e.g. MANGOHUD_CONFIG=fps,frametime"),
+                    [width, 24.0],
+                    TextEdit::singleline(&mut vals.extra_env).hint_text("One KEY=value per line"),
                 );
                 ui.end_row();
             });
     });
 
-    ui.add_space(8.0);
-    section(ui, "Save files (shared by every build)", |ui| {
+    ui.add_space(10.0);
+    if ui.button("Save Settings").clicked() {
+        state.actions.push(Action::Save);
+    }
+}
+
+fn draw_saves_tab(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
+    let mut saves_path = core.settings.saves_dir.clone();
+    section(ui, "Shared save files", |ui| {
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 150.0).max(120.0);
             let response = ui.add_sized(
-                [width, 22.0],
-                TextEdit::singleline(&mut saves_path).hint_text("Shared LARP_LINUX_DATA folder"),
+                [width, 24.0],
+                TextEdit::singleline(&mut saves_path).hint_text("Shared data folder"),
             );
             if response.lost_focus() && response.changed() {
                 state.actions.push(Action::SaveDirty);
@@ -637,6 +742,7 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 state.actions.push(Action::OpenSaves);
             }
         });
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui.button("Backup Now").clicked() {
                 state.actions.push(Action::BackupNow);
@@ -644,85 +750,92 @@ fn draw_form(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             if ui.button("Restore...").clicked() {
                 state.actions.push(Action::RestorePrompt);
             }
-            ui.label(
-                RichText::new(
-                    state
-                        .saves_info
-                        .as_deref()
-                        .unwrap_or("Reading save folder..."),
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                state
+                    .saves_info
+                    .as_deref()
+                    .unwrap_or("Reading save folder..."),
+            )
+            .size(11.0)
+            .color(MUTED),
+        );
+    });
+    core.settings.saves_dir = saves_path;
+}
+
+fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Settings").size(16.0).strong().color(TEXT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Back").color(MUTED))
+                        .fill(Color32::TRANSPARENT),
                 )
-                .small()
-                .color(Color32::from_rgb(190, 190, 202)),
+                .clicked()
+            {
+                state.show_settings = false;
+            }
+        });
+    });
+    ui.add_space(8.0);
+
+    let mut mangohud = core.settings.mangohud;
+    let mut mangohud_config = core.settings.mangohud_config.clone();
+    let mut drpc = core.settings.drpc;
+    let mut backup_keep = core.settings.backup_keep;
+    let mut backup_before = core.settings.backup_before_launch;
+
+    section(ui, "Overlay", |ui| {
+        ui.checkbox(&mut mangohud, RichText::new("MangoHud").color(TEXT));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Config").color(MUTED));
+            let width = (ui.available_width() - 10.0).max(200.0);
+            ui.add_sized(
+                [width, 24.0],
+                TextEdit::singleline(&mut mangohud_config).hint_text("fps,frametime"),
             );
         });
     });
 
+    ui.add_space(8.0);
+    section(ui, "Save files", |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Keep backups").color(MUTED));
+            ui.add(egui::DragValue::new(&mut backup_keep).range(1..=200));
+        });
+        ui.checkbox(
+            &mut backup_before,
+            RichText::new("Backup before launch").color(TEXT),
+        );
+    });
+
+    ui.add_space(8.0);
+    section(ui, "Integration", |ui| {
+        if ui
+            .checkbox(
+                &mut drpc,
+                RichText::new("Discord Rich Presence").color(TEXT),
+            )
+            .changed()
+        {
+            state.actions.push(Action::DrpcToggled(drpc));
+        }
+    });
+
     ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        let launch = egui::Button::new(RichText::new("Launch Game").size(15.0))
-            .min_size(egui::vec2(150.0, 34.0));
-        if ui.add_enabled(!state.running, launch).clicked() {
-            state.actions.push(Action::Launch);
-        }
-        if ui
-            .add_enabled(
-                state.running,
-                egui::Button::new("Stop").min_size(egui::vec2(80.0, 34.0)),
-            )
-            .clicked()
-        {
-            state.actions.push(Action::Stop);
-        }
-        if ui
-            .add_enabled(
-                !state.running,
-                egui::Button::new("Dry Run").min_size(egui::vec2(90.0, 34.0)),
-            )
-            .clicked()
-        {
-            state.actions.push(Action::DryRun);
-        }
-        if ui.button("Save Settings").clicked() {
-            state.actions.push(Action::Save);
-        }
-    });
+    if ui.button("Save Settings").clicked() {
+        state.actions.push(Action::Save);
+    }
 
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!state.running, egui::Button::new("Check Setup"))
-            .clicked()
-        {
-            state.actions.push(Action::CheckSetup);
-        }
-        let supports_install = meta
-            .as_ref()
-            .map(|meta| meta.supports_install)
-            .unwrap_or(false);
-        if supports_install
-            && ui
-                .add_enabled(!state.running, egui::Button::new("Install Shader Compiler"))
-                .clicked()
-        {
-            state.actions.push(Action::InstallCompiler);
-        }
-        let has_update = meta.as_ref().map(|meta| meta.has_update).unwrap_or(false);
-        if ui
-            .add_enabled(
-                !state.running && has_update,
-                egui::Button::new("Update Build"),
-            )
-            .clicked()
-        {
-            state.actions.push(Action::Update);
-        }
-        if ui.button("Clear Log").clicked() {
-            state.log.clear();
-        }
-    });
-
-    core.settings.game_path = game_path;
-    core.settings.saves_dir = saves_path;
+    core.settings.mangohud = mangohud;
+    core.settings.mangohud_config = mangohud_config;
+    core.settings.backup_keep = backup_keep;
+    core.settings.backup_before_launch = backup_before;
+    core.settings.drpc = drpc;
 }
 
 fn draw_option(
@@ -742,19 +855,22 @@ fn draw_option(
     match option.kind.as_str() {
         "env-check" => {
             let mut checked = model::value_as_bool(&current);
-            if ui.checkbox(&mut checked, label).changed() {
+            if ui
+                .checkbox(&mut checked, RichText::new(label).color(TEXT))
+                .changed()
+            {
                 vals.options
                     .insert(option.key.clone(), Value::Bool(checked));
             }
             ui.end_row();
         }
         "env-dir" => {
-            ui.label(label);
+            ui.label(RichText::new(label).color(MUTED));
             ui.horizontal(|ui| {
                 let mut text = model::value_as_string(&current);
                 let width = (ui.available_width() - 80.0).max(80.0);
                 if ui
-                    .add_sized([width, 22.0], TextEdit::singleline(&mut text))
+                    .add_sized([width, 24.0], TextEdit::singleline(&mut text))
                     .changed()
                 {
                     vals.options
@@ -767,11 +883,11 @@ fn draw_option(
             ui.end_row();
         }
         "env-text" => {
-            ui.label(label);
+            ui.label(RichText::new(label).color(MUTED));
             let mut text = model::value_as_string(&current);
             let width = (ui.available_width() - 10.0).max(160.0);
             if ui
-                .add_sized([width, 22.0], TextEdit::singleline(&mut text))
+                .add_sized([width, 24.0], TextEdit::singleline(&mut text))
                 .changed()
             {
                 vals.options
@@ -780,7 +896,7 @@ fn draw_option(
             ui.end_row();
         }
         _ => {
-            ui.label(label);
+            ui.label(RichText::new(label).color(MUTED));
             let mut text = model::value_as_string(&current);
             let display = if text.trim().is_empty() {
                 "default".to_string()
@@ -811,24 +927,45 @@ fn draw_option(
     }
 }
 
-fn draw_log(ui: &mut egui::Ui, state: &mut UiState) {
-    let height = ui.available_height().max(80.0);
+fn draw_log_drawer(ui: &mut egui::Ui, state: &mut UiState) {
+    ui.horizontal(|ui| {
+        let label = if state.log_open {
+            "Hide log"
+        } else {
+            "Show log"
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(label).size(11.0).color(MUTED))
+                    .fill(Color32::TRANSPARENT),
+            )
+            .clicked()
+        {
+            state.log_open = !state.log_open;
+        }
+        if state.log_open && ui.button("Clear").clicked() {
+            state.log.clear();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(&state.status).size(11.0).color(TEAL));
+        });
+    });
+
+    if !state.log_open {
+        return;
+    }
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(10, 10, 16, 215))
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 30),
-        ))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(6))
+        .fill(Color32::from_rgba_unmultiplied(10, 8, 16, 235))
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            let inner_height = (height - 12.0).max(60.0);
-            ui.set_min_height(inner_height);
+            ui.set_min_height(190.0);
             egui::ScrollArea::vertical()
                 .id_salt("log-scroll")
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
-                .max_height(inner_height)
+                .max_height(190.0)
                 .show(ui, |ui| {
                     if state.log.is_empty() {
                         ui.weak("(no output yet)");
@@ -845,11 +982,88 @@ fn draw_log(ui: &mut egui::Ui, state: &mut UiState) {
                     }
                 });
         });
-    ui.label(
-        RichText::new(&state.status)
-            .small()
-            .color(Color32::from_rgb(180, 195, 215)),
+}
+
+fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.label(RichText::new(title).size(12.0).strong().color(TEAL));
+            ui.add_space(6.0);
+            add(ui)
+        })
+        .inner
+}
+
+fn paint_background(ui: &mut egui::Ui, state: &UiState) {
+    let rect = ui.max_rect();
+    if let Some(texture) = &state.bg_tex {
+        let size = texture.size_vec2();
+        if size.x > 0.0 && size.y > 0.0 {
+            let scale = (rect.width() / size.x).max(rect.height() / size.y);
+            let draw_size = size * scale;
+            let image_rect = egui::Rect::from_center_size(rect.center(), draw_size);
+            ui.painter().image(
+                texture.id(),
+                image_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(13, 11, 20, 216),
     );
+}
+
+fn draw_splash(ui: &mut egui::Ui, state: &mut UiState) {
+    let rect = ui.max_rect();
+    let mut image_bottom = rect.center().y;
+    if let Some(texture) = &state.splash_tex {
+        let size = texture.size_vec2();
+        if size.x > 0.0 && size.y > 0.0 {
+            let scale = ((rect.width() * 0.72) / size.x)
+                .min((rect.height() * 0.70) / size.y)
+                .min(1.0);
+            let draw_size = size * scale;
+            let image_rect =
+                egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 12.0), draw_size);
+            ui.painter().image(
+                texture.id(),
+                image_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            image_bottom = image_rect.max.y;
+        }
+    }
+    ui.painter().text(
+        egui::pos2(rect.center().x, image_bottom + 12.0),
+        Align2::CENTER_TOP,
+        "Launching... (click to dismiss)",
+        FontId::proportional(13.0),
+        TEAL,
+    );
+
+    let response = ui.interact(rect, egui::Id::new("vi-splash"), egui::Sense::click());
+    if response.clicked() {
+        state.splash = false;
+        state.splash_started = None;
+    }
+    if state
+        .splash_started
+        .map(|start| start.elapsed() > Duration::from_secs(30 * 60))
+        .unwrap_or(false)
+    {
+        state.splash = false;
+        state.splash_started = None;
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
 }
 
 fn draw_alert(ctx: &egui::Context, state: &mut UiState) {
