@@ -24,7 +24,7 @@ leaked exe status and takedown notices.
     util.rs                   dialogs, timestamps, sizes, shell helpers
     ui.rs                     egui window, splash, dialogs
   builds.default.json         build registry (embedded via include_str!)
-  splash.png, launcher-bg.jpg, icon.png
+  splash.png, launcher-bg.jpg, icon.png, icon.svg
   install.sh                  cargo build, binary and menu entry install
 
 ~/.config/vi-launcher/

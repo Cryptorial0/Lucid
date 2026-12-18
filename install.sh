@@ -102,6 +102,10 @@ if [[ -f $project_dir/icon.png ]]; then
     cp -- "$project_dir/icon.png" "$data_home/icons/hicolor/256x256/apps/lucid.png"
     cp -- "$project_dir/icon.png" "$data_home/icons/lucid.png"
 fi
+if [[ -f $project_dir/icon.svg ]]; then
+    mkdir -p -- "$data_home/icons/hicolor/scalable/apps"
+    cp -- "$project_dir/icon.svg" "$data_home/icons/hicolor/scalable/apps/lucid.svg"
+fi
 rm -f -- "$data_home/icons/hicolor/256x256/apps/vi-launcher.png" "$data_home/icons/vi-launcher.png"
 
 desktop=$data_home/applications/lucid.desktop
