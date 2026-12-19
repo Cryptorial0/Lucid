@@ -123,6 +123,12 @@ pub struct Build {
     /// browser and `install_hint` is shown in the install prompt.
     pub install_url: String,
     pub install_hint: String,
+    /// Optional shell command Lucid runs to install the build itself. Runs
+    /// supervised with live logs; `install_url`/`install_hint` are shown as a
+    /// fallback before and after.
+    pub installer: String,
+    /// Optional local path override for the build icon.
+    pub icon: String,
     pub version: VersionSpec,
 }
 
@@ -147,6 +153,8 @@ impl Default for Build {
             update: UpdateSpec::default(),
             install_url: String::new(),
             install_hint: String::new(),
+            installer: String::new(),
+            icon: String::new(),
             version: VersionSpec::default(),
         }
     }
@@ -174,10 +182,22 @@ impl Build {
         !self.download.repo.trim().is_empty() && !self.download.asset_glob.trim().is_empty()
     }
 
-    /// True when the build has manual-install guidance instead of a release
-    /// download (native runtimes without a GitHub/Gitea release).
+    /// True when the build has manual-install guidance or an installer command
+    /// instead of a release download.
     pub fn install_available(&self) -> bool {
-        !self.install_url.trim().is_empty()
+        !self.install_url.trim().is_empty() || self.can_auto_install()
+    }
+
+    /// True when Lucid can run the build's own installer instead of only
+    /// linking to the project page.
+    pub fn can_auto_install(&self) -> bool {
+        !self.installer.trim().is_empty()
+    }
+
+    /// True when the build has either a release repo updater or a native
+    /// update command configured.
+    pub fn has_update(&self) -> bool {
+        !self.update.repo.trim().is_empty() || !self.update.command.trim().is_empty()
     }
 }
 
@@ -224,6 +244,9 @@ pub fn option_choice_label(option: &BuildOption, value: &str) -> String {
 pub struct UpdateSpec {
     pub repo: String,
     pub asset_glob: String,
+    /// Optional native update command (run via `sh -c`) when the build
+    /// updates itself instead of pulling a GitHub/Gitea release archive.
+    pub command: String,
     pub preserve: Vec<String>,
     pub clear_cache: Vec<String>,
 }
@@ -234,6 +257,9 @@ pub struct UpdateSpec {
 pub struct DownloadSpec {
     pub repo: String,
     pub asset_glob: String,
+    /// Optional Gitea/GitHub contents API URL for `linux/` wrapper scripts when
+    /// a release archive omits `linux/run.sh` (e.g. archived Windows builds).
+    pub linux_wrapper_url: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -447,8 +473,10 @@ pub fn build_version(build: &Build, values: &BuildValues) -> String {
     };
     if !spec.regex.trim().is_empty() {
         if let Ok(regex) = regex::Regex::new(&spec.regex) {
-            if let Some(found) = regex.find(&text) {
-                return found.as_str().to_string();
+            if let Some(caps) = regex.captures(&text) {
+                if let Some(found) = caps.get(1).or_else(|| caps.get(0)) {
+                    return found.as_str().to_string();
+                }
             }
         }
     }

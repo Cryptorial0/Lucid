@@ -27,7 +27,7 @@
       ],
       "download": {
         "repo": "https://git.larpcity.xyz/larpcity/larp",
-        "asset_glob": "larp-*-linux-linux-FULL.zip"
+        "asset_glob": "larp-*-linux*FULL.zip"
       },
       "update": {
         "repo": "https://git.larpcity.xyz/larpcity/larp",
@@ -61,6 +61,11 @@
         {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false},
         {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
       ],
+      "download": {
+        "repo": "https://git.gtahub.st/github/iceboerg00--larp-amd",
+        "asset_glob": "larp-amd-*.zip",
+        "linux_wrapper_url": "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/contents/linux"
+      },
       "update": {
         "repo": "https://git.gtahub.st/github/iceboerg00--larp-amd",
         "asset_glob": "larp-amd-*.zip",
@@ -109,7 +114,7 @@
         "preserve": ["d3dcompiler_47.dll"],
         "clear_cache": ["~/.cache/vodka"]
       },
-      "version": {"file": ".vodka-version", "regex": "v\\d+\\.\\d+\\.\\d+"}
+      "version": {"file": "CHANGELOG.md", "regex": "## (\\d+\\.\\d+\\.\\d+)"}
     },
     "kovak": {
       "id": "kovak",
@@ -135,6 +140,10 @@
         {"key": "KOVAK_AMD_GLASS_PREPASS", "label": "AMD glass prepass", "type": "env-check", "on": "", "off": "0", "default": true},
         {"key": "KOVAK_LOOP_SHAPE", "label": "Loop shape (troubleshoot)", "type": "env-check", "on": "1", "off": "", "default": false}
       ],
+      "download": {
+        "repo": "Diegodevcpp/Kovak",
+        "asset_glob": "kovak-win64.zip"
+      },
       "update": {
         "repo": "Diegodevcpp/Kovak",
         "asset_glob": "kovak-win64.zip",
@@ -150,7 +159,7 @@
       "path": "~/.local/share/PengVIn/current",
       "linux_dir": "linux",
       "exe_hint": "",
-      "portwatch": "",
+      "portwatch": "pengvin",
       "prefix_default": "",
       "command": "~/.local/share/PengVIn/current/pengvin run {dry_run} --game {game}",
       "env": {},
@@ -163,9 +172,10 @@
         {"key": "run.precompile", "label": "Shader precompile", "type": "cli-set", "values": ["", "all", "first", "off"], "default": ""}
       ],
       "install_url": "https://radicle.network/nodes/iris.radicle.network/rad%3Az2K8fticzSEZb5PF9YDFk2GHY3V3b",
-      "install_hint": "PengVIn is distributed on Radicle. Open the project page, clone it, and place the `pengvin` binary at ~/.local/share/PengVIn/current/pengvin (or set the command path in builds.json).",
-      "update": {},
-      "version": {"file": "", "regex": ""}
+      "install_hint": "PengVIn is distributed on Radicle and builds from source. Lucid will install the rad CLI, create an identity, clone the signed project and run its installer.",
+      "installer": "set -e; export PATH=\"$HOME/.radicle/bin:$PATH\"; command -v rad >/dev/null 2>&1 || curl -sSfL https://radicle.dev/install | sh; rad self --home >/dev/null 2>&1 || printf '\\n' | rad auth --alias lucid --stdin; rad node status 2>&1 | grep -q \"Node is running\" || rad node start >/dev/null; i=0; until rad node status 2>&1 | grep -q \"Node is running\" || [ \"$i\" -ge 15 ]; do sleep 1; i=$((i+1)); done; for peer in z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP@hkm0b4ywrts.sn.mynetname.net:8776 z6MkmXdBVkNiieUuEAgS6Td4qMzqP969tFfTpe3Lx79iS2Wf@seed.pipapo.org:8776 z6Mkg6hT6EeW4TcrP1oNS2RMZKhw9LCruEzzKtXwBs1hTJJf@radicle.tareifz.me:8776 z6MkwfrBy9mKTfcVELcV4wc6zfN379FPMnAqsxnwt4j2TdQ2@radicle.jarg.io:8776; do rad node connect --timeout 6s \"$peer\" || true; done; src=\"${XDG_CACHE_HOME:-$HOME/.cache}/lucid-pengvin-src\"; rm -rf \"$src\"; rad clone --seed z6MkoD4tKh4U8QKLQi5c91QMrAPJNVKsXEmfXEWHnZN5YenP --scope followed --timeout 30s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b \"$src\" || { rm -rf \"$src\"; rad clone --seed z6MkmXdBVkNiieUuEAgS6Td4qMzqP969tFfTpe3Lx79iS2Wf --scope followed --timeout 45s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b \"$src\"; } || { rm -rf \"$src\"; rad clone --scope followed --timeout 60s --signed-refs-feature-level parent rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b \"$src\"; }; (cd \"$src\" && ./install.sh); rm -rf \"$src\"",
+      "update": {"command": "~/.local/share/PengVIn/current/pengvin update"},
+      "version": {"file": "channel", "regex": "main\\s+([0-9a-f]{7})"}
     }
   }
 }

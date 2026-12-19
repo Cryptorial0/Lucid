@@ -13,22 +13,33 @@ use egui::{
     TextureOptions,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SPLASH_BYTES: &[u8] = include_bytes!("../splash.png");
+pub const APP_ICON_BYTES: &[u8] = include_bytes!("../icon.png");
+const ICON_VODKA: &[u8] = include_bytes!("../assets/icons/vodka.png");
+const ICON_PENGVIN: &[u8] = include_bytes!("../assets/icons/pengvin.png");
 
-// Warm charcoal surfaces, one sunset accent, hairline dividers.
+// Warm charcoal surfaces, one sunset accent, crisp semantic pill tints.
 pub const BG: Color32 = Color32::from_rgb(20, 18, 22);
 pub const SURFACE: Color32 = Color32::from_rgb(28, 26, 32);
 pub const RAISED: Color32 = Color32::from_rgb(35, 33, 40);
+pub const SURFACE_HOVER: Color32 = Color32::from_rgb(34, 32, 40);
 pub const HAIRLINE: Color32 = Color32::from_rgb(46, 44, 52);
+pub const CARD_BORDER: Color32 = Color32::from_rgb(56, 53, 66);
 pub const TEXT: Color32 = Color32::from_rgb(237, 234, 228);
 pub const MUTED: Color32 = Color32::from_rgb(154, 150, 160);
 pub const ACCENT: Color32 = Color32::from_rgb(255, 107, 94);
 pub const AMBER: Color32 = Color32::from_rgb(224, 160, 60);
+pub const SUCCESS: Color32 = Color32::from_rgb(106, 214, 158);
+pub const BLUE: Color32 = Color32::from_rgb(112, 178, 245);
+pub const NVIDIA_GREEN: Color32 = Color32::from_rgb(138, 212, 92);
+pub const AMD_RED: Color32 = Color32::from_rgb(245, 118, 104);
+pub const INTEL_CYAN: Color32 = Color32::from_rgb(96, 186, 232);
 
 fn with_alpha(color: Color32, alpha: f32) -> Color32 {
     let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -55,7 +66,13 @@ pub enum Tab {
     Options,
     Mods,
     Saves,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
     Tracker,
+    Build,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +145,9 @@ pub enum Action {
     DownloadBuild {
         build_id: String,
     },
+    InstallBuild {
+        build_id: String,
+    },
     BackupNow,
     RestorePrompt,
     Restore(PathBuf),
@@ -173,6 +193,8 @@ pub struct UiState {
     pub splash_started: Option<Instant>,
     pub pid: Arc<Mutex<Option<u32>>>,
     pub splash_tex: Option<TextureHandle>,
+    pub app_icon: Option<TextureHandle>,
+    pub build_icons: BTreeMap<String, TextureHandle>,
     pub protons: Vec<String>,
     pub actions: Vec<Action>,
     pub alert: Option<Alert>,
@@ -185,6 +207,8 @@ pub struct UiState {
     pub download_prompt: Option<String>,
     pub downloading_build: Option<String>,
     pub install_prompt: Option<String>,
+    pub installing_build: Option<String>,
+    pub updating_build: Option<String>,
     pub add_build: Option<AddBuildDraft>,
     pub saves_info: Option<String>,
     pub saves_info_pending: bool,
@@ -193,7 +217,7 @@ pub struct UiState {
     pub drpc_active: bool,
     pub pending_launch: bool,
     pub sidebar_collapsed: bool,
-    pub show_settings: bool,
+    pub page: Page,
     pub tab: Tab,
     pub log_open: bool,
     pub portwatch: Option<portwatch::Snapshot>,
@@ -204,6 +228,7 @@ pub struct UiState {
     pub mods_sort: ModSort,
     pub tracker_query: String,
     pub tracker_mine_only: bool,
+    pub tracker_linux_only: bool,
     pub installing_mod: Option<String>,
     pub install_plan: Option<InstallPlan>,
     pub install_target: String,
@@ -220,6 +245,8 @@ impl UiState {
             splash_started: None,
             pid: Arc::new(Mutex::new(None)),
             splash_tex: load_texture(ctx, "splash", SPLASH_BYTES),
+            app_icon: load_texture(ctx, "app-icon", APP_ICON_BYTES),
+            build_icons: load_default_build_icons(ctx),
             protons: detect_protons(),
             actions: Vec::new(),
             alert: None,
@@ -232,6 +259,8 @@ impl UiState {
             download_prompt: None,
             downloading_build: None,
             install_prompt: None,
+            installing_build: None,
+            updating_build: None,
             add_build: None,
             saves_info: None,
             saves_info_pending: false,
@@ -240,7 +269,7 @@ impl UiState {
             drpc_active: false,
             pending_launch: false,
             sidebar_collapsed: false,
-            show_settings: false,
+            page: Page::Tracker,
             tab: Tab::Play,
             log_open: false,
             portwatch: None,
@@ -251,6 +280,7 @@ impl UiState {
             mods_sort: ModSort::Trending,
             tracker_query: String::new(),
             tracker_mine_only: false,
+            tracker_linux_only: false,
             installing_mod: None,
             install_plan: None,
             install_target: String::new(),
@@ -278,6 +308,233 @@ fn load_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<Texture
     let size = [image.width() as usize, image.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
     Some(ctx.load_texture(name, color, TextureOptions::LINEAR))
+}
+
+fn load_default_build_icons(ctx: &egui::Context) -> BTreeMap<String, TextureHandle> {
+    let mut map = BTreeMap::new();
+    for (id, bytes) in [("vodka", ICON_VODKA), ("pengvin", ICON_PENGVIN)] {
+        if let Some(tex) = load_texture(ctx, &format!("build-icon-{id}"), bytes) {
+            map.insert(id.to_string(), tex);
+        }
+    }
+    map
+}
+
+fn ensure_custom_build_icon(ctx: &egui::Context, state: &mut UiState, build: &Build) {
+    let path_str = build.icon.trim();
+    if path_str.is_empty() || state.build_icons.contains_key(&build.id) {
+        return;
+    }
+    let path = model::expand(path_str);
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Some(tex) = load_texture(ctx, &format!("build-icon-{}", build.id), &bytes) {
+            state.build_icons.insert(build.id.clone(), tex);
+        }
+    }
+}
+
+fn draw_build_icon(
+    ui: &mut egui::Ui,
+    state: &UiState,
+    build: &Build,
+    size: f32,
+    sel_t: f32,
+    border: Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let radius = CornerRadius::same((size * 0.23).round() as u8);
+    if let Some(tex) = state.build_icons.get(&build.id) {
+        ui.painter()
+            .rect_filled(rect, radius, Color32::from_rgb(24, 22, 28));
+        egui::Image::new(tex)
+            .fit_to_exact_size(egui::vec2(size, size))
+            .corner_radius(radius)
+            .paint_at(ui, rect);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        let letter = build
+            .name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
+        ui.painter().rect_filled(
+            rect,
+            radius,
+            lerp_color(RAISED, Color32::from_rgb(72, 46, 49), sel_t),
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            letter,
+            FontId::proportional(size * 0.46),
+            lerp_color(MUTED, ACCENT, sel_t),
+        );
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+fn draw_tracker_glyph(ui: &mut egui::Ui, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    let bar_w = 3.5;
+    let gap = 2.5;
+    let bottom = c.y + 7.0;
+    for (i, h) in [6.0_f32, 10.0, 14.0].iter().enumerate() {
+        let x = c.x - (1.5 * bar_w + gap) + (i as f32) * (bar_w + gap);
+        let bar =
+            egui::Rect::from_min_max(egui::pos2(x, bottom - h), egui::pos2(x + bar_w, bottom));
+        ui.painter().rect_filled(bar, CornerRadius::same(1), color);
+    }
+}
+
+fn draw_plus_glyph(ui: &mut egui::Ui, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    let half = 5.0;
+    let stroke = Stroke::new(1.6_f32, color);
+    ui.painter().line_segment(
+        [egui::pos2(c.x - half, c.y), egui::pos2(c.x + half, c.y)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(c.x, c.y - half), egui::pos2(c.x, c.y + half)],
+        stroke,
+    );
+}
+
+fn draw_sliders_glyph(ui: &mut egui::Ui, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    let half = 5.5;
+    let stroke = Stroke::new(1.4_f32, color);
+    let y1 = c.y - 3.0;
+    let y2 = c.y + 3.0;
+    ui.painter().line_segment(
+        [egui::pos2(c.x - half, y1), egui::pos2(c.x + half, y1)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(c.x - half, y2), egui::pos2(c.x + half, y2)],
+        stroke,
+    );
+    ui.painter()
+        .circle_filled(egui::pos2(c.x + 2.0, y1), 2.1, color);
+    ui.painter()
+        .circle_filled(egui::pos2(c.x - 2.0, y2), 2.1, color);
+}
+
+fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.5).color(fg));
+        });
+}
+
+fn tinted_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    badge(
+        ui,
+        text,
+        color,
+        with_alpha(color, 0.14),
+        with_alpha(color, 0.42),
+    );
+}
+
+fn platform_badge(ui: &mut egui::Ui, os: &str) {
+    let color = if os.eq_ignore_ascii_case("Linux") {
+        SUCCESS
+    } else if os.eq_ignore_ascii_case("Windows") {
+        BLUE
+    } else {
+        MUTED
+    };
+    tinted_badge(ui, os, color);
+}
+
+fn vendor_badge(ui: &mut egui::Ui, vendor: &str) {
+    let color = if vendor.eq_ignore_ascii_case("AMD") {
+        AMD_RED
+    } else if vendor.eq_ignore_ascii_case("NVIDIA") {
+        NVIDIA_GREEN
+    } else if vendor.eq_ignore_ascii_case("Intel") {
+        INTEL_CYAN
+    } else {
+        MUTED
+    };
+    tinted_badge(ui, vendor, color);
+}
+
+fn milestone_badge(ui: &mut egui::Ui, reached: &str) {
+    let lower = reached.to_lowercase();
+    let color = if lower.contains("playable") {
+        SUCCESS
+    } else if lower.contains("world") || lower.contains("menu") {
+        AMBER
+    } else {
+        MUTED
+    };
+    tinted_badge(ui, reached, color);
+}
+
+fn accent_badge(ui: &mut egui::Ui, text: &str) {
+    tinted_badge(ui, text, ACCENT);
+}
+
+fn filter_pill(ui: &mut egui::Ui, label: &str, active: &mut bool) {
+    let fg = if *active { ACCENT } else { MUTED };
+    let bg = if *active {
+        with_alpha(ACCENT, 0.16)
+    } else {
+        RAISED
+    };
+    let stroke = if *active {
+        Stroke::new(1.0_f32, with_alpha(ACCENT, 0.55))
+    } else {
+        Stroke::new(1.0_f32, HAIRLINE)
+    };
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).color(fg))
+            .fill(bg)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(13))
+            .min_size(egui::vec2(0.0, 26.0)),
+    );
+    if resp.clicked() {
+        *active = !*active;
+    }
+}
+
+fn ranked_builds(snapshot: &portwatch::Snapshot) -> Vec<(&String, &portwatch::BuildStats)> {
+    let mut ranked: Vec<(&String, &portwatch::BuildStats)> = snapshot
+        .community
+        .builds
+        .iter()
+        .filter(|(_, stats)| {
+            stats.lab_score() > 0.0
+                && !matches!(stats.status.as_str(), "retired" | "dead" | "dmca" | "held")
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.lab_score()
+            .partial_cmp(&a.1.lab_score())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.testers.cmp(&a.1.testers))
+            .then_with(|| a.1.name.cmp(&b.1.name))
+    });
+    ranked
 }
 
 fn detect_protons() -> Vec<String> {
@@ -349,23 +606,48 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
         .frame(
             egui::Frame::new()
                 .fill(BG)
-                .inner_margin(Margin::symmetric(16, 12)),
+                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .inner_margin(Margin::symmetric(16, 10)),
         )
         .show(ctx, |ui| draw_header(ui, core, state));
 
     if !state.sidebar_collapsed {
         egui::SidePanel::left("rail")
             .resizable(false)
-            .exact_width(216.0)
+            .exact_width(224.0)
             .frame(
                 egui::Frame::new()
                     .fill(SURFACE)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
                     .inner_margin(Margin::symmetric(10, 12)),
             )
             .show(ctx, |ui| draw_rail(ui, core, state));
     }
 
-    let view_target = if state.show_settings { 1.0 } else { 0.0 };
+    let log_t = animate_bool(ctx, egui::Id::new("output-drawer"), state.log_open, 0.26);
+    let busy_bar = state.installing_build.is_some()
+        || state.downloading_build.is_some()
+        || state.updating_build.is_some()
+        || state.self_updating
+        || state.installing_mod.is_some();
+    let drawer_height =
+        24.0 + if busy_bar { 10.0 } else { 0.0 } + if log_t > 0.001 { 196.0 * log_t } else { 0.0 };
+    egui::TopBottomPanel::bottom("output")
+        .resizable(false)
+        .exact_height(drawer_height + 18.0)
+        .frame(
+            egui::Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .inner_margin(Margin::symmetric(20, 8)),
+        )
+        .show(ctx, |ui| draw_output(ui, state, log_t));
+
+    let view_target = match state.page {
+        Page::Tracker => 0.0,
+        Page::Build => 1.0,
+        Page::Settings => 2.0,
+    };
     let view_pos = ctx.animate_value_with_time(egui::Id::new("view-fade"), view_target, 0.26);
     let view_alpha = (1.0 - (view_pos - view_target).abs()).clamp(0.15, 1.0);
     egui::CentralPanel::default()
@@ -376,10 +658,15 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
         )
         .show(ctx, |ui| {
             ui.multiply_opacity(view_alpha);
-            if state.show_settings {
-                draw_settings(ui, core, state);
-            } else {
-                draw_build(ui, core, state);
+            match state.page {
+                Page::Tracker => draw_tracker_page(ui, core, state),
+                Page::Settings => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| draw_settings(ui, core, state));
+                }
+                Page::Build => draw_build(ui, core, state),
             }
         });
 
@@ -407,31 +694,177 @@ fn draw_header(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             state.sidebar_collapsed = !state.sidebar_collapsed;
         }
         ui.add_space(10.0);
+        if let Some(tex) = &state.app_icon {
+            ui.add(
+                egui::Image::new(tex)
+                    .fit_to_exact_size(egui::vec2(18.0, 18.0))
+                    .corner_radius(CornerRadius::same(4)),
+            );
+            ui.add_space(4.0);
+        }
         ui.label(RichText::new(crate::APP_NAME).size(15.0).color(TEXT));
+        ui.label(
+            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .size(11.0)
+                .color(MUTED),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let running_t = animate_bool(
-                ui.ctx(),
-                egui::Id::new("status-running"),
-                state.running,
-                0.3,
-            );
-            let label = if state.running { "Running" } else { "Idle" };
-            ui.label(
-                RichText::new(label)
-                    .size(12.0)
-                    .color(lerp_color(MUTED, ACCENT, running_t)),
-            );
-            if let Some(build) = core.active_build() {
-                ui.label(RichText::new(&build.name).size(12.0).color(MUTED));
-                ui.label(RichText::new("/").size(12.0).color(HAIRLINE));
-            }
+            let busy = state.running
+                || state.updating_build.is_some()
+                || state.installing_build.is_some()
+                || state.downloading_build.is_some();
+            let active_name = core
+                .active_build()
+                .map(|build| build.name.as_str())
+                .unwrap_or("No build");
+            let dot_color = if state.running {
+                SUCCESS
+            } else if busy {
+                ACCENT
+            } else {
+                MUTED
+            };
+            let label = if state.running {
+                format!("Running {active_name}")
+            } else if let Some(id) = state.updating_build.as_deref() {
+                let n = core
+                    .builds
+                    .iter()
+                    .find(|b| b.id == id)
+                    .map(|b| b.name.as_str())
+                    .unwrap_or(id);
+                format!("Updating {n}")
+            } else if let Some(id) = state.installing_build.as_deref() {
+                let n = core
+                    .builds
+                    .iter()
+                    .find(|b| b.id == id)
+                    .map(|b| b.name.as_str())
+                    .unwrap_or(id);
+                format!("Installing {n}")
+            } else if let Some(id) = state.downloading_build.as_deref() {
+                let n = core
+                    .builds
+                    .iter()
+                    .find(|b| b.id == id)
+                    .map(|b| b.name.as_str())
+                    .unwrap_or(id);
+                format!("Downloading {n}")
+            } else {
+                format!("{active_name} · Idle")
+            };
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.0, dot_color);
+                        ui.label(RichText::new(label).size(11.5).color(if busy {
+                            TEXT
+                        } else {
+                            MUTED
+                        }));
+                    });
+                });
         });
     });
 }
 
 fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
+    // Unified Tracker row matching the launcher items below (zero emojis).
+    let tracker_selected = state.page == Page::Tracker;
+    let tracker_t = animate_bool(
+        ui.ctx(),
+        egui::Id::new("rail-tracker"),
+        tracker_selected,
+        0.24,
+    );
+    let tracker_sub = state
+        .portwatch
+        .as_ref()
+        .and_then(|snap| {
+            let ranked = ranked_builds(snap);
+            ranked.first().map(|(_, leader)| {
+                format!(
+                    "{} · {} ranked",
+                    format_score(leader.lab_score()),
+                    ranked.len()
+                )
+            })
+        })
+        .unwrap_or_else(|| "PortWatch Lab".to_string());
+    let tracker_inner = egui::Frame::new()
+        .fill(with_alpha(RAISED, tracker_t))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                let tile_bg = lerp_color(RAISED, Color32::from_rgb(72, 46, 49), tracker_t);
+                let tile_border = lerp_color(HAIRLINE, with_alpha(ACCENT, 0.55), tracker_t);
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(7), tile_bg);
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(7),
+                    Stroke::new(1.0_f32, tile_border),
+                    egui::StrokeKind::Inside,
+                );
+                draw_tracker_glyph(ui, rect, lerp_color(MUTED, ACCENT, tracker_t));
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Tracker").size(13.5).color(TEXT));
+                    ui.label(RichText::new(tracker_sub).size(11.0).color(MUTED));
+                });
+            });
+        });
+    let tracker_resp = tracker_inner.response.interact(egui::Sense::click());
+    if tracker_t > 0.01 {
+        let r = tracker_resp.rect;
+        let height = (r.height() - 12.0) * tracker_t;
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(
+                egui::pos2(r.left() - 10.0, r.center().y),
+                egui::vec2(3.0, height),
+            ),
+            CornerRadius::same(2),
+            with_alpha(ACCENT, tracker_t),
+        );
+    }
+    let tracker_hover_t = animate_bool(
+        ui.ctx(),
+        egui::Id::new("rail-tracker-hover"),
+        tracker_resp.hovered() && !tracker_selected,
+        0.18,
+    );
+    if tracker_hover_t > 0.01 {
+        ui.painter().rect_stroke(
+            tracker_resp.rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, with_alpha(HAIRLINE, tracker_hover_t)),
+            egui::StrokeKind::Middle,
+        );
+    }
+    if tracker_resp.clicked() && !tracker_selected {
+        state.page = Page::Tracker;
+    }
+
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(RichText::new("LAUNCHERS").size(10.0).color(MUTED));
+    });
+    ui.add_space(4.0);
+
     let current = core.settings.current_build.clone();
-    for build in &core.builds {
+    let builds: Vec<Build> = core.builds.clone();
+    for build in &builds {
         if core
             .settings
             .hide_legacy_builds
@@ -440,7 +873,8 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         {
             continue;
         }
-        let selected = build.id == current && !state.show_settings;
+        ensure_custom_build_icon(ui.ctx(), state, build);
+        let selected = build.id == current && state.page == Page::Build;
         let sel_t = animate_bool(
             ui.ctx(),
             egui::Id::new(("rail-sel", build.id.as_str())),
@@ -451,6 +885,16 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         let version = model::build_version(build, &values);
         let run_missing = model::build_missing(build, &values);
         let downloading = state.downloading_build.as_deref() == Some(build.id.as_str());
+        let installing = state.installing_build.as_deref() == Some(build.id.as_str());
+        let updating = state.updating_build.as_deref() == Some(build.id.as_str());
+        let busy = downloading || installing || updating;
+        let dot_color = if busy {
+            ACCENT
+        } else if run_missing {
+            AMBER
+        } else {
+            SUCCESS
+        };
 
         let frame = egui::Frame::new()
             .fill(with_alpha(RAISED, sel_t))
@@ -459,32 +903,17 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         let inner = frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let letter = build
-                    .name
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_uppercase()
-                    .to_string();
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::same(7),
-                    lerp_color(RAISED, Color32::from_rgb(72, 46, 49), sel_t),
-                );
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    letter,
-                    FontId::proportional(14.0),
-                    lerp_color(MUTED, ACCENT, sel_t),
-                );
+                let border = lerp_color(HAIRLINE, with_alpha(ACCENT, 0.55), sel_t);
+                draw_build_icon(ui, state, build, 30.0, sel_t, border);
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&build.name).size(13.5).color(TEXT));
                     let sub = if downloading {
                         "downloading...".to_string()
+                    } else if installing {
+                        "installing...".to_string()
+                    } else if updating {
+                        "updating...".to_string()
                     } else if run_missing {
                         "not installed".to_string()
                     } else if version.is_empty() {
@@ -492,13 +921,22 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                     } else {
                         version
                     };
-                    ui.label(RichText::new(sub).size(11.0).color(if downloading {
+                    ui.label(RichText::new(sub).size(11.0).color(if busy {
                         ACCENT
                     } else if run_missing {
                         AMBER
                     } else {
                         MUTED
                     }));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot.center(),
+                        2.8,
+                        with_alpha(dot_color, if selected || busy { 1.0 } else { 0.72 }),
+                    );
                 });
             });
         });
@@ -530,46 +968,98 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             );
         }
         if response.clicked() && !selected {
-            state.show_settings = false;
+            state.page = Page::Build;
             state.actions.push(Action::SwitchBuild(build.id.clone()));
         }
         ui.add_space(2.0);
     }
 
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        ui.add_space(6.0);
-        let settings_selected = state.show_settings;
+        ui.add_space(4.0);
+        let settings_selected = state.page == Page::Settings;
         let settings_t = animate_bool(
             ui.ctx(),
             egui::Id::new("rail-settings"),
             settings_selected,
             0.24,
         );
-        if ui
-            .add_sized(
-                [ui.available_width(), 32.0],
-                egui::Button::new(
-                    RichText::new("Settings")
-                        .size(13.0)
-                        .color(lerp_color(MUTED, TEXT, settings_t)),
-                )
-                .fill(with_alpha(RAISED, settings_t))
-                .corner_radius(CornerRadius::same(8)),
-            )
-            .clicked()
-        {
-            state.show_settings = !state.show_settings;
+        let settings_inner = egui::Frame::new()
+            .fill(with_alpha(RAISED, settings_t))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    draw_sliders_glyph(ui, rect, lerp_color(MUTED, ACCENT, settings_t));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Settings")
+                            .size(13.0)
+                            .color(lerp_color(MUTED, TEXT, settings_t)),
+                    );
+                });
+            });
+        let settings_resp = settings_inner.response.interact(egui::Sense::click());
+        if settings_t > 0.01 {
+            let r = settings_resp.rect;
+            let height = (r.height() - 10.0) * settings_t;
+            ui.painter().rect_filled(
+                egui::Rect::from_center_size(
+                    egui::pos2(r.left() - 10.0, r.center().y),
+                    egui::vec2(3.0, height),
+                ),
+                CornerRadius::same(2),
+                with_alpha(ACCENT, settings_t),
+            );
         }
-        ui.add_space(4.0);
-        if ui
-            .add_sized(
-                [ui.available_width(), 32.0],
-                egui::Button::new(RichText::new("Add build").size(13.0).color(MUTED)).frame(false),
-            )
-            .clicked()
-        {
+        if settings_resp.hovered() && !settings_selected {
+            ui.painter().rect_stroke(
+                settings_resp.rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0_f32, HAIRLINE),
+                egui::StrokeKind::Middle,
+            );
+        }
+        if settings_resp.clicked() {
+            state.page = if state.page == Page::Settings {
+                Page::Build
+            } else {
+                Page::Settings
+            };
+        }
+
+        ui.add_space(2.0);
+        let add_inner = egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    draw_plus_glyph(ui, rect, MUTED);
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Add build").size(13.0).color(MUTED));
+                });
+            });
+        let add_resp = add_inner.response.interact(egui::Sense::click());
+        if add_resp.hovered() {
+            ui.painter().rect_stroke(
+                add_resp.rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0_f32, HAIRLINE),
+                egui::StrokeKind::Middle,
+            );
+        }
+        if add_resp.clicked() {
             state.actions.push(Action::AddBuildStart);
         }
+        ui.add_space(6.0);
+        hairline(ui);
+        ui.add_space(6.0);
     });
 }
 
@@ -586,108 +1076,140 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let can_download = build.download_available();
     let can_install = build.install_available();
     let downloading = state.downloading_build.as_deref() == Some(build.id.as_str());
+    let installing = state.installing_build.as_deref() == Some(build.id.as_str());
 
-    // Hero: title + metadata on the left, primary actions on the right.
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(&build.name).size(26.0).color(TEXT));
-            let mut sub = String::new();
-            if let Some(m) = &meta {
-                if !m.version.is_empty() {
-                    sub.push_str(&m.version);
-                    sub.push_str("   ");
-                }
-                sub.push_str(&m.path);
-            }
-            ui.label(RichText::new(sub).size(12.0).color(MUTED));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if state.running {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Stop").size(14.0).color(TEXT))
-                            .fill(RAISED)
-                            .corner_radius(CornerRadius::same(9))
-                            .min_size(egui::vec2(84.0, 38.0)),
-                    )
-                    .clicked()
-                {
-                    state.actions.push(Action::Stop);
-                }
-            } else if run_missing && can_download {
-                let label = if downloading {
-                    "Downloading..."
-                } else {
-                    "Download"
-                };
-                if ui
-                    .add_enabled(
-                        !downloading,
-                        egui::Button::new(
-                            RichText::new(label)
-                                .size(14.0)
-                                .color(Color32::from_rgb(24, 16, 14)),
-                        )
-                        .fill(ACCENT)
-                        .corner_radius(CornerRadius::same(9))
-                        .min_size(egui::vec2(120.0, 38.0)),
-                    )
-                    .clicked()
-                {
-                    state.log_open = true;
-                    state.actions.push(Action::DownloadBuild {
-                        build_id: build.id.clone(),
+    ensure_custom_build_icon(ui.ctx(), state, &build);
+    let pw_id_hero = model::portwatch_id(&build, &core.values(&build.id));
+    let lab_score_hero = state
+        .portwatch
+        .as_ref()
+        .and_then(|s| s.build_stats(&pw_id_hero))
+        .map(|s| s.lab_score())
+        .filter(|score| *score > 0.0);
+
+    // Hero card: icon + title + metadata pills on the left, primary actions on the right.
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                draw_build_icon(ui, state, &build, 44.0, 1.0, with_alpha(ACCENT, 0.35));
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&build.name).size(24.0).color(TEXT));
+                        if let Some(m) = &meta {
+                            if !m.version.is_empty() {
+                                badge(ui, &m.version, TEXT, RAISED, CARD_BORDER);
+                            }
+                            if m.native {
+                                tinted_badge(ui, "Native Linux", SUCCESS);
+                            } else {
+                                badge(ui, "Wine / Proton", MUTED, RAISED, HAIRLINE);
+                            }
+                        }
+                        if let Some(score) = lab_score_hero {
+                            accent_badge(ui, &format!("Lab {}", format_score(score)));
+                        }
                     });
-                }
-            } else if run_missing && can_install {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Install...")
-                                .size(14.0)
-                                .color(Color32::from_rgb(24, 16, 14)),
-                        )
-                        .fill(ACCENT)
-                        .corner_radius(CornerRadius::same(9))
-                        .min_size(egui::vec2(120.0, 38.0)),
-                    )
-                    .clicked()
-                {
-                    state.install_prompt = Some(build.id.clone());
-                }
-            } else {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Play")
-                                .size(15.0)
-                                .color(Color32::from_rgb(24, 16, 14)),
-                        )
-                        .fill(ACCENT)
-                        .corner_radius(CornerRadius::same(9))
-                        .min_size(egui::vec2(110.0, 38.0)),
-                    )
-                    .clicked()
-                {
-                    state.log_open = true;
-                    state.actions.push(Action::Launch);
-                }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Dry run").size(13.0).color(MUTED))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::new(1.0_f32, HAIRLINE))
-                            .corner_radius(CornerRadius::same(9))
-                            .min_size(egui::vec2(84.0, 38.0)),
-                    )
-                    .clicked()
-                {
-                    state.log_open = true;
-                    state.actions.push(Action::DryRun);
-                }
-            }
+                    if let Some(m) = &meta {
+                        ui.label(RichText::new(&m.path).size(11.5).color(MUTED));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.running {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Stop").size(14.0).color(TEXT))
+                                    .fill(RAISED)
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(egui::vec2(84.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            state.actions.push(Action::Stop);
+                        }
+                    } else if run_missing && can_download {
+                        let label = if downloading {
+                            "Downloading..."
+                        } else {
+                            "Download"
+                        };
+                        if ui
+                            .add_enabled(
+                                !downloading,
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .size(14.0)
+                                        .color(Color32::from_rgb(24, 16, 14)),
+                                )
+                                .fill(ACCENT)
+                                .corner_radius(CornerRadius::same(9))
+                                .min_size(egui::vec2(120.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            state.actions.push(Action::DownloadBuild {
+                                build_id: build.id.clone(),
+                            });
+                        }
+                    } else if run_missing && can_install {
+                        let label = if installing {
+                            "Installing..."
+                        } else {
+                            "Install..."
+                        };
+                        if ui
+                            .add_enabled(
+                                !installing,
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .size(14.0)
+                                        .color(Color32::from_rgb(24, 16, 14)),
+                                )
+                                .fill(ACCENT)
+                                .corner_radius(CornerRadius::same(9))
+                                .min_size(egui::vec2(120.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            state.install_prompt = Some(build.id.clone());
+                        }
+                    } else {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Play")
+                                        .size(15.0)
+                                        .color(Color32::from_rgb(24, 16, 14)),
+                                )
+                                .fill(ACCENT)
+                                .corner_radius(CornerRadius::same(9))
+                                .min_size(egui::vec2(110.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            state.actions.push(Action::Launch);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Dry run").size(13.0).color(MUTED))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(egui::vec2(84.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            state.actions.push(Action::DryRun);
+                        }
+                    }
+                });
+            });
         });
-    });
 
     if let Some(m) = &meta {
         if m.run_missing {
@@ -708,8 +1230,6 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     }
 
     ui.add_space(14.0);
-    hairline(ui);
-    ui.add_space(10.0);
 
     // Underline tabs. One indicator slides between the tab centres.
     ui.horizontal(|ui| {
@@ -719,7 +1239,6 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             (Tab::Options, "Options"),
             (Tab::Mods, "Mods"),
             (Tab::Saves, "Saves"),
-            (Tab::Tracker, "Tracker"),
         ] {
             let selected = state.tab == tab;
             let sel_t = animate_bool(
@@ -780,21 +1299,12 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     draw_portwatch_strip(ui, state, &pw_id);
     ui.add_space(10.0);
 
-    let log_t = animate_bool(
-        ui.ctx(),
-        egui::Id::new("output-drawer"),
-        state.log_open,
-        0.26,
-    );
-    let log_height = 210.0 * log_t;
-    let reserved = log_height + 40.0;
-    let content_height = (ui.available_height() - reserved).max(160.0);
+    let content_height = ui.available_height().max(160.0);
     let tab_index = match state.tab {
         Tab::Play => 0.0,
         Tab::Options => 1.0,
         Tab::Mods => 2.0,
         Tab::Saves => 3.0,
-        Tab::Tracker => 4.0,
     };
     let tab_pos = ui
         .ctx()
@@ -813,12 +1323,24 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 Tab::Options => draw_options(ui, core, state, &build),
                 Tab::Mods => draw_mods(ui, core, state, &build),
                 Tab::Saves => draw_saves(ui, core, state),
-                Tab::Tracker => draw_tracker(ui, core, state),
             }
         });
+}
 
-    ui.add_space(8.0);
-    draw_output(ui, state, log_t);
+fn draw_tracker_page(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
+    ui.label(RichText::new("Tracker").size(24.0).color(TEXT));
+    ui.label(
+        RichText::new("Live PortWatch VI compatibility efforts across all builds.")
+            .size(11.5)
+            .color(MUTED),
+    );
+    ui.add_space(12.0);
+    hairline(ui);
+    ui.add_space(12.0);
+    egui::ScrollArea::vertical()
+        .id_salt("tracker-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| draw_tracker(ui, core, state));
 }
 
 fn hairline(ui: &mut egui::Ui) {
@@ -968,10 +1490,8 @@ fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
             [190.0, 26.0],
             TextEdit::singleline(&mut state.tracker_query).hint_text("Search builds"),
         );
-        ui.checkbox(
-            &mut state.tracker_mine_only,
-            RichText::new("In launcher").size(12.5).color(TEXT),
-        );
+        filter_pill(ui, "In launcher", &mut state.tracker_mine_only);
+        filter_pill(ui, "Linux", &mut state.tracker_linux_only);
         if ui
             .add_enabled(
                 !state.portwatch_loading,
@@ -1028,6 +1548,24 @@ fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
         return;
     };
 
+    let ranked = ranked_builds(&snapshot);
+
+    if ranked.is_empty() && state.portwatch_loading {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Refreshing PortWatch Lab rankings...")
+                .size(12.0)
+                .color(MUTED),
+        );
+        return;
+    }
+
+    if let Some((_, leader)) = ranked.first() {
+        ui.add_space(10.0);
+        let total_testers: u64 = ranked.iter().map(|(_, s)| s.testers).sum();
+        draw_overall_progress(ui, leader, total_testers, ranked.len());
+    }
+
     let mine: std::collections::BTreeSet<String> = core
         .builds
         .iter()
@@ -1036,170 +1574,287 @@ fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
         .collect();
 
     let query = state.tracker_query.trim().to_lowercase();
-    let efforts: Vec<&portwatch::Effort> = snapshot
-        .tracker
-        .efforts
+    let visible: Vec<(usize, &String, &portwatch::BuildStats)> = ranked
         .iter()
-        .filter(|effort| {
-            if state.tracker_mine_only && !mine.contains(effort.id.as_str()) {
+        .enumerate()
+        .filter(|(_, (id, stats))| {
+            if state.tracker_mine_only && !mine.contains(id.as_str()) {
+                return false;
+            }
+            if state.tracker_linux_only && !stats.has_os("Linux") {
                 return false;
             }
             if query.is_empty() {
                 return true;
             }
+            let effort_summary = snapshot
+                .effort(id.as_str())
+                .map(|e| e.summary.as_str())
+                .unwrap_or("");
             let haystack = format!(
-                "{} {} {} {} {}",
-                effort.name,
-                effort.id,
-                effort.repo.as_deref().unwrap_or(""),
-                effort.approach,
-                effort.summary
+                "{} {} {} {}",
+                stats.name,
+                id,
+                stats.repo.as_deref().unwrap_or(""),
+                effort_summary
             )
             .to_lowercase();
             query
                 .split_whitespace()
                 .all(|token| haystack.contains(token))
         })
+        .map(|(rank, (id, stats))| (rank, *id, *stats))
         .collect();
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     ui.label(
         RichText::new(format!(
-            "{} tracked efforts, updated {}",
-            efforts.len(),
-            portwatch::short_date(&snapshot.tracker.updated)
+            "{} of {} ranked builds, updated {}",
+            visible.len(),
+            ranked.len(),
+            portwatch::short_date(&snapshot.community.updated)
         ))
         .size(11.5)
         .color(MUTED),
     );
     ui.add_space(8.0);
 
-    if efforts.is_empty() {
+    if visible.is_empty() {
         ui.label(
-            RichText::new("No efforts match this filter.")
+            RichText::new("No builds match this filter.")
                 .size(12.0)
                 .color(MUTED),
         );
         return;
     }
 
-    for (index, effort) in efforts.iter().enumerate() {
-        let stats = snapshot.build_stats(&effort.id);
-        draw_effort_card(
+    for (rank, id, stats) in visible {
+        let effort = snapshot.effort(id.as_str());
+        draw_race_card(
             ui,
-            effort,
-            index,
-            mine.contains(effort.id.as_str()),
+            id,
             stats,
+            effort,
+            rank,
+            mine.contains(id.as_str()),
             &mut state.actions,
         );
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     }
 }
 
-fn draw_effort_card(
+fn format_score(score: f64) -> String {
+    if (score - score.round()).abs() < 0.05 {
+        format!("{:.0}%", score.round())
+    } else {
+        format!("{score:.1}%")
+    }
+}
+
+fn milestone_label(reached: &str) -> String {
+    let mut chars = reached.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "Tracked".to_string(),
+    }
+}
+
+fn draw_overall_progress(
     ui: &mut egui::Ui,
-    effort: &portwatch::Effort,
+    leader: &portwatch::BuildStats,
+    total_testers: u64,
+    ranked_count: usize,
+) {
+    let score = leader.lab_score();
+    let reached = leader
+        .lab
+        .as_ref()
+        .map(|l| milestone_label(&l.reached))
+        .unwrap_or_else(|| "Playable".to_string());
+    let card = egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("OVERALL PROGRESS  ·  PORTWATCH LAB")
+                    .size(10.5)
+                    .color(MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(format_score(score)).size(36.0).color(ACCENT));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Leader: {}", leader.name))
+                                .size(12.5)
+                                .color(TEXT),
+                        );
+                        milestone_badge(ui, &reached);
+                    });
+                });
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for (label, value) in [
+                        ("Builds ranked", ranked_count.to_string()),
+                        ("Testers", total_testers.to_string()),
+                        ("Milestone", reached.clone()),
+                    ] {
+                        egui::Frame::new()
+                            .fill(RAISED)
+                            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                    ui.set_min_width(88.0);
+                                    ui.label(RichText::new(value).size(15.0).color(TEXT));
+                                    ui.label(RichText::new(label).size(10.5).color(MUTED));
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            progress_bar_full(ui, (score / 100.0) as f32, 14.0, ACCENT);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("6% Exe runs · 12% First frame · 18% Main menu · 24% In the world · 30% Playable")
+                        .size(10.5)
+                        .color(MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("100% Complete").size(10.5).color(MUTED));
+                });
+            });
+        });
+    let r = card.response.rect;
+    let strip = egui::Rect::from_min_max(
+        egui::pos2(r.left() + 10.0, r.top()),
+        egui::pos2(r.right() - 10.0, r.top() + 2.0),
+    );
+    ui.painter()
+        .rect_filled(strip, CornerRadius::same(1), with_alpha(ACCENT, 0.85));
+}
+
+fn draw_race_card(
+    ui: &mut egui::Ui,
+    id: &str,
+    stats: &portwatch::BuildStats,
+    effort: Option<&portwatch::Effort>,
     rank: usize,
     is_mine: bool,
-    stats: Option<&portwatch::BuildStats>,
     actions: &mut Vec<Action>,
 ) {
-    let repo_url = effort.repo_url();
+    let repo_url = stats
+        .repo_url()
+        .or_else(|| effort.and_then(|e| e.repo_url()));
+    let score = stats.lab_score();
+    let reached = stats
+        .lab
+        .as_ref()
+        .map(|l| milestone_label(&l.reached))
+        .unwrap_or_else(|| "Tracked".to_string());
+    let name = if stats.name.is_empty() {
+        id
+    } else {
+        stats.name.as_str()
+    };
+    let rank_color = match rank {
+        0 => ACCENT,
+        1 => AMBER,
+        2 => TEXT,
+        _ => MUTED,
+    };
+
     egui::Frame::new()
-        .fill(if is_mine { RAISED } else { SURFACE })
+        .fill(if is_mine { SURFACE_HOVER } else { SURFACE })
         .stroke(Stroke::new(
             1.0_f32,
-            if is_mine { ACCENT } else { HAIRLINE },
+            if is_mine {
+                with_alpha(ACCENT, 0.65)
+            } else {
+                HAIRLINE
+            },
         ))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("{:02}", rank + 1))
-                        .size(14.0)
-                        .color(if is_mine { ACCENT } else { MUTED }),
+                let (rank_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    rank_rect,
+                    CornerRadius::same(7),
+                    if rank == 0 {
+                        with_alpha(ACCENT, 0.16)
+                    } else {
+                        RAISED
+                    },
                 );
-                ui.add_space(8.0);
+                ui.painter().rect_stroke(
+                    rank_rect,
+                    CornerRadius::same(7),
+                    Stroke::new(
+                        1.0_f32,
+                        if rank == 0 {
+                            with_alpha(ACCENT, 0.45)
+                        } else {
+                            HAIRLINE
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    rank_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{:02}", rank + 1),
+                    FontId::proportional(12.5),
+                    rank_color,
+                );
+                ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&effort.name).size(14.0).color(TEXT));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(name).size(14.5).color(TEXT));
                         if is_mine {
-                            ui.label(RichText::new("In launcher").size(10.5).color(ACCENT));
+                            accent_badge(ui, "In launcher");
                         }
-                        if !effort.tier.is_empty() {
-                            ui.label(RichText::new(&effort.tier).size(10.5).color(MUTED));
+                        if stats.has_os("Linux") {
+                            platform_badge(ui, "Linux");
                         }
-                        if let Some(stats) = stats {
-                            if !stats.status.is_empty() {
-                                let color = match stats.status.as_str() {
-                                    "testing" => ACCENT,
-                                    "retired" => MUTED,
-                                    _ => AMBER,
-                                };
-                                ui.label(RichText::new(&stats.status).size(10.5).color(color));
+                        if stats.has_os("Windows") {
+                            platform_badge(ui, "Windows");
+                        }
+                        for vendor in ["AMD", "NVIDIA", "Intel"] {
+                            if stats.vendor_fps(vendor).is_some() {
+                                vendor_badge(ui, vendor);
                             }
                         }
                     });
-                    let mut meta = effort.repo.clone().unwrap_or_default();
-                    if !effort.approach.is_empty() {
-                        if !meta.is_empty() {
-                            meta.push_str(" · ");
-                        }
-                        meta.push_str(&effort.approach);
-                    }
-                    if !effort.gpu.is_empty() {
-                        if !meta.is_empty() {
-                            meta.push_str(" · ");
-                        }
-                        meta.push_str(&effort.gpu.join("/"));
-                    }
-                    if !meta.is_empty() {
-                        ui.label(RichText::new(meta).size(11.0).color(MUTED));
-                    }
-                    ui.horizontal(|ui| {
-                        progress_bar(ui, effort_milestone(&effort.gta), ACCENT);
-                        let mut numbers = String::new();
-                        if effort.gta.fps > 0.0 {
-                            numbers.push_str(&format!("~{:.0} fps", effort.gta.fps));
-                        }
-                        if let Some(stats) = stats {
-                            if let Some(range) = &stats.fps_range {
-                                if range.len() == 2 {
-                                    if !numbers.is_empty() {
-                                        numbers.push_str(" · ");
-                                    }
-                                    numbers
-                                        .push_str(&format!("{:.0}-{:.0} fps", range[0], range[1]));
-                                }
-                            }
-                            if stats.testers > 0 {
-                                if !numbers.is_empty() {
-                                    numbers.push_str(" · ");
-                                }
-                                numbers.push_str(&format!("{} testers", stats.testers));
-                            }
-                        }
-                        if !numbers.is_empty() {
-                            ui.label(RichText::new(numbers).size(11.0).color(MUTED));
-                        }
-                    });
-                    if !effort.summary.is_empty() {
-                        ui.label(
-                            RichText::new(truncate(&effort.summary, 160))
-                                .size(11.5)
-                                .color(MUTED),
-                        );
+                    if let Some(repo) = stats.repo.as_deref().filter(|r| !r.is_empty()) {
+                        ui.label(RichText::new(repo).size(11.0).color(MUTED));
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                        ui.set_min_width(68.0);
+                        ui.label(RichText::new(format_score(score)).size(16.5).color(ACCENT));
+                        milestone_badge(ui, &reached);
+                    });
                     if let Some(url) = &repo_url {
+                        ui.add_space(8.0);
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("Repo").size(11.5).color(MUTED))
-                                    .frame(false),
+                                    .fill(RAISED)
+                                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                    .corner_radius(CornerRadius::same(6)),
                             )
                             .clicked()
                         {
@@ -1208,24 +1863,69 @@ fn draw_effort_card(
                     }
                 });
             });
+
+            ui.add_space(9.0);
+            progress_bar_full(ui, (score / 100.0) as f32, 10.0, ACCENT);
+            ui.add_space(6.0);
+
+            let mut metrics: Vec<(String, &'static str)> = Vec::new();
+            if stats.gta.fps > 0.0 {
+                metrics.push((format!("{:.1}", stats.gta.fps), " fps"));
+            } else if let Some(range) = &stats.fps_range {
+                if range.len() == 2 {
+                    metrics.push((format!("{:.0}-{:.0}", range[0], range[1]), " fps"));
+                }
+            }
+            if stats.gta.render > 0.0 {
+                metrics.push((format!("{:.0}%", stats.gta.render * 100.0), " fidelity"));
+            }
+            if let (Some(vram), Some(ram)) = (stats.gta.vram_gb, stats.gta.ram_gb) {
+                metrics.push((format!("{vram:.0}/{ram:.0} GB"), " VRAM/RAM"));
+            }
+            if stats.testers > 0 {
+                metrics.push((stats.testers.to_string(), " testers"));
+            }
+            if let Some(cph) = stats.crashes_per_hour {
+                metrics.push((format!("{cph:.2}/h"), " crashes"));
+            }
+            if !metrics.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (i, (val, unit)) in metrics.iter().enumerate() {
+                        if i > 0 {
+                            ui.label(RichText::new("  ·  ").size(11.0).color(CARD_BORDER));
+                        }
+                        ui.label(RichText::new(val).size(11.0).color(TEXT));
+                        ui.label(RichText::new(*unit).size(11.0).color(MUTED));
+                    }
+                });
+            }
         });
 }
 
-fn effort_milestone(g: &portwatch::GtaProgress) -> f32 {
-    let stages = [g.loads, g.boots, g.menu, g.world];
-    let reached: f64 = stages.iter().map(|v| v.clamp(0.0, 1.0)).sum();
-    (reached / stages.len() as f64) as f32
-}
-
-fn progress_bar(ui: &mut egui::Ui, fraction: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(120.0, 6.0), egui::Sense::hover());
+fn progress_bar_full(ui: &mut egui::Ui, fraction: f32, height: f32, color: Color32) {
+    let width = ui.available_width().max(60.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(3), RAISED);
+    let radius = CornerRadius::same((height / 2.0).round() as u8);
+    painter.rect_filled(rect, radius, RAISED);
     let fill = rect.shrink2(egui::vec2(1.0, 1.0));
-    let width = (fill.width() * fraction.clamp(0.0, 1.0)).max(0.0);
-    if width > 0.0 {
-        let fill_rect = egui::Rect::from_min_size(fill.min, egui::vec2(width, fill.height()));
-        painter.rect_filled(fill_rect, CornerRadius::same(2), color);
+    let fill_w = (fill.width() * fraction.clamp(0.0, 1.0)).max(0.0);
+    if fill_w > 0.0 {
+        let fill_rect = egui::Rect::from_min_size(fill.min, egui::vec2(fill_w, fill.height()));
+        painter.rect_filled(fill_rect, radius, color);
+        let sheen = egui::Rect::from_min_size(
+            fill_rect.min,
+            egui::vec2(fill_rect.width(), (fill_rect.height() * 0.42).max(1.0)),
+        );
+        painter.rect_filled(sheen, radius, with_alpha(Color32::WHITE, 0.14));
+    }
+    for pct in [0.06_f32, 0.12, 0.18, 0.24, 0.30] {
+        let x = rect.left() + rect.width() * pct;
+        painter.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            Stroke::new(1.0_f32, with_alpha(BG, 0.5)),
+        );
     }
 }
 
@@ -1617,115 +2317,141 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
     let vals: &mut BuildValues = core.settings.builds.entry(build_id.clone()).or_default();
 
     if !build.is_native() {
-        group_title(ui, "Runner");
-        if let Some(runner_env) = build.runner_env.as_deref() {
-            if !runner_env.trim().is_empty() && !build.runners.is_empty() {
+        egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                group_title(ui, "Runtime");
+                if let Some(runner_env) = build.runner_env.as_deref() {
+                    if !runner_env.trim().is_empty() && !build.runners.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Runner").size(12.0).color(MUTED));
+                            let mut runner = if vals.runner.trim().is_empty() {
+                                build.runners[0].clone()
+                            } else {
+                                vals.runner.clone()
+                            };
+                            egui::ComboBox::from_id_salt("runner-select")
+                                .width(140.0)
+                                .selected_text(runner.clone())
+                                .show_ui(ui, |ui| {
+                                    for c in &build.runners {
+                                        ui.selectable_value(&mut runner, c.clone(), c);
+                                    }
+                                });
+                            if runner != vals.runner {
+                                vals.runner = runner;
+                            }
+                            ui.label(
+                                RichText::new(format!("via {runner_env}"))
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Runner").size(12.0).color(MUTED));
-                    let mut runner = if vals.runner.trim().is_empty() {
-                        build.runners[0].clone()
+                    ui.label(RichText::new("Proton").size(12.0).color(MUTED));
+                    let current_proton = if vals.proton.trim().is_empty() {
+                        "(auto-detect)".to_string()
                     } else {
-                        vals.runner.clone()
+                        vals.proton.clone()
                     };
-                    egui::ComboBox::from_id_salt("runner-select")
-                        .width(140.0)
-                        .selected_text(runner.clone())
+                    let mut selected = current_proton.clone();
+                    egui::ComboBox::from_id_salt("proton-select")
+                        .width(430.0)
+                        .selected_text(selected.clone())
                         .show_ui(ui, |ui| {
-                            for c in &build.runners {
-                                ui.selectable_value(&mut runner, c.clone(), c);
+                            ui.selectable_value(&mut selected, String::new(), "(auto-detect)");
+                            for p in &protons {
+                                ui.selectable_value(&mut selected, p.clone(), p);
+                            }
+                            if !vals.proton.trim().is_empty()
+                                && !protons.iter().any(|p| p == &vals.proton)
+                            {
+                                let shown = vals.proton.clone();
+                                ui.selectable_value(&mut selected, vals.proton.clone(), shown);
                             }
                         });
-                    if runner != vals.runner {
-                        vals.runner = runner;
+                    if selected != current_proton {
+                        vals.proton = selected;
                     }
-                    ui.label(
-                        RichText::new(format!("via {runner_env}"))
-                            .size(11.0)
-                            .color(MUTED),
-                    );
+                    if ui.button("Browse...").clicked() {
+                        state.actions.push(Action::BrowseProton);
+                    }
                 });
                 ui.add_space(6.0);
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Proton").size(12.0).color(MUTED));
-            let current_proton = if vals.proton.trim().is_empty() {
-                "(auto-detect)".to_string()
-            } else {
-                vals.proton.clone()
-            };
-            let mut selected = current_proton.clone();
-            egui::ComboBox::from_id_salt("proton-select")
-                .width(430.0)
-                .selected_text(selected.clone())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut selected, String::new(), "(auto-detect)");
-                    for p in &protons {
-                        ui.selectable_value(&mut selected, p.clone(), p);
-                    }
-                    if !vals.proton.trim().is_empty() && !protons.iter().any(|p| p == &vals.proton)
-                    {
-                        let shown = vals.proton.clone();
-                        ui.selectable_value(&mut selected, vals.proton.clone(), shown);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Prefix").size(12.0).color(MUTED));
+                    let width = (ui.available_width() - 80.0).max(120.0);
+                    ui.add_sized(
+                        [width, 26.0],
+                        TextEdit::singleline(&mut vals.prefix).hint_text(&build.prefix_default),
+                    );
+                    if ui.button("Folder...").clicked() {
+                        state.actions.push(Action::BrowsePrefix);
                     }
                 });
-            if selected != current_proton {
-                vals.proton = selected;
-            }
-            if ui.button("Browse...").clicked() {
-                state.actions.push(Action::BrowseProton);
-            }
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Prefix").size(12.0).color(MUTED));
-            let width = (ui.available_width() - 70.0).max(120.0);
-            ui.add_sized(
-                [width, 26.0],
-                TextEdit::singleline(&mut vals.prefix).hint_text(&build.prefix_default),
-            );
-            if ui.button("Folder...").clicked() {
-                state.actions.push(Action::BrowsePrefix);
-            }
-        });
-        ui.add_space(12.0);
-        hairline(ui);
-        ui.add_space(12.0);
+            });
+        ui.add_space(10.0);
     }
 
-    group_title(ui, "Maintenance");
-    ui.horizontal(|ui| {
-        let native = build.is_native();
-        if !native
-            && ui
-                .add_enabled(!state.running, egui::Button::new("Check setup"))
-                .clicked()
-        {
-            state.actions.push(Action::CheckSetup);
-        }
-        let supports_install = meta.as_ref().map(|m| m.supports_install).unwrap_or(false);
-        if !native
-            && supports_install
-            && ui
-                .add_enabled(!state.running, egui::Button::new("Install shader compiler"))
-                .clicked()
-        {
-            state.actions.push(Action::InstallCompiler);
-        }
-        let has_update = meta.as_ref().map(|m| m.has_update).unwrap_or(false);
-        if ui
-            .add_enabled(
-                !state.running && has_update,
-                egui::Button::new("Update build"),
-            )
-            .clicked()
-        {
-            state.actions.push(Action::Update);
-        }
-        if ui.button("Save settings").clicked() {
-            state.actions.push(Action::Save);
-        }
-    });
+    let updating = state.updating_build.as_deref() == Some(build.id.as_str());
+    let run_missing = meta.as_ref().map(|m| m.run_missing).unwrap_or(false);
+    let any_busy = state.running
+        || state.updating_build.is_some()
+        || state.installing_build.is_some()
+        || state.downloading_build.is_some();
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            group_title(ui, "Maintenance");
+            ui.horizontal(|ui| {
+                let native = build.is_native();
+                if !native
+                    && ui
+                        .add_enabled(!any_busy, egui::Button::new("Check setup"))
+                        .clicked()
+                {
+                    state.actions.push(Action::CheckSetup);
+                }
+                let supports_install = meta.as_ref().map(|m| m.supports_install).unwrap_or(false);
+                if !native
+                    && supports_install
+                    && ui
+                        .add_enabled(!any_busy, egui::Button::new("Install shader compiler"))
+                        .clicked()
+                {
+                    state.actions.push(Action::InstallCompiler);
+                }
+                let has_update = meta.as_ref().map(|m| m.has_update).unwrap_or(false);
+                let update_label = if updating {
+                    "Updating..."
+                } else {
+                    "Update build"
+                };
+                if ui
+                    .add_enabled(
+                        !any_busy && has_update && !run_missing,
+                        egui::Button::new(update_label),
+                    )
+                    .clicked()
+                {
+                    state.actions.push(Action::Update);
+                }
+                if ui.button("Save settings").clicked() {
+                    state.actions.push(Action::Save);
+                }
+            });
+        });
 }
 
 fn draw_options(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: &Build) {
@@ -1785,40 +2511,54 @@ fn draw_options(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: 
 }
 
 fn draw_saves(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
-    group_title(ui, "Shared save folder");
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(&core.settings.saves_dir)
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            group_title(ui, "Shared save folder");
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&core.settings.saves_dir)
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                if ui.button("Open").clicked() {
+                    state.actions.push(Action::OpenSaves);
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    state
+                        .saves_info
+                        .as_deref()
+                        .unwrap_or("Reading save folder..."),
+                )
                 .size(12.0)
                 .color(MUTED),
-        );
-        if ui.button("Open").clicked() {
-            state.actions.push(Action::OpenSaves);
-        }
-    });
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(
-            state
-                .saves_info
-                .as_deref()
-                .unwrap_or("Reading save folder..."),
-        )
-        .size(12.0)
-        .color(MUTED),
-    );
-    ui.add_space(12.0);
-    hairline(ui);
-    ui.add_space(12.0);
-    group_title(ui, "Backups");
-    ui.horizontal(|ui| {
-        if ui.button("Backup now").clicked() {
-            state.actions.push(Action::BackupNow);
-        }
-        if ui.button("Restore...").clicked() {
-            state.actions.push(Action::RestorePrompt);
-        }
-    });
+            );
+        });
+    ui.add_space(10.0);
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            group_title(ui, "Backups");
+            ui.horizontal(|ui| {
+                if ui.button("Backup now").clicked() {
+                    state.actions.push(Action::BackupNow);
+                }
+                if ui.button("Restore...").clicked() {
+                    state.actions.push(Action::RestorePrompt);
+                }
+            });
+        });
 }
 
 fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
@@ -1829,7 +2569,7 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 .add(egui::Button::new(RichText::new("Back").size(12.0).color(MUTED)).frame(false))
                 .clicked()
             {
-                state.show_settings = false;
+                state.page = Page::Build;
             }
         });
     });
@@ -2121,7 +2861,36 @@ fn draw_option(
     }
 }
 
+fn draw_activity_bar(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 4.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(2), RAISED);
+    let t = ui.input(|i| i.time) as f32;
+    let cycle = (t * 0.65).fract();
+    let pill_w = (rect.width() * 0.28).max(48.0).min(rect.width());
+    let span = rect.width() + pill_w;
+    let x0 = (rect.left() - pill_w + span * cycle).max(rect.left());
+    let x1 = (rect.left() - pill_w + span * cycle + pill_w).min(rect.right());
+    if x1 > x0 {
+        let pill =
+            egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom()));
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(2), ACCENT);
+    }
+    ui.ctx().request_repaint();
+}
+
 fn draw_output(ui: &mut egui::Ui, state: &mut UiState, open_t: f32) {
+    let busy = state.installing_build.is_some()
+        || state.downloading_build.is_some()
+        || state.updating_build.is_some()
+        || state.self_updating
+        || state.installing_mod.is_some();
+    if busy {
+        draw_activity_bar(ui);
+        ui.add_space(4.0);
+    }
     ui.horizontal(|ui| {
         let label = if state.log_open {
             "Hide output"
@@ -2401,7 +3170,6 @@ fn draw_download_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
         });
     if download {
         state.download_prompt = None;
-        state.log_open = true;
         state.actions.push(Action::DownloadBuild {
             build_id: build.id.clone(),
         });
@@ -2414,6 +3182,10 @@ fn draw_install_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
     let Some(build_id) = state.install_prompt.clone() else {
         return;
     };
+    if state.installing_build.as_deref() == Some(build_id.as_str()) {
+        state.install_prompt = None;
+        return;
+    }
     let Some(build) = core.builds.iter().find(|build| build.id == build_id) else {
         state.install_prompt = None;
         return;
@@ -2422,9 +3194,16 @@ fn draw_install_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
         state.install_prompt = None;
         return;
     }
+    let values = core.values(&build.id);
+    if !model::build_missing(build, &values) {
+        state.install_prompt = None;
+        return;
+    }
     let name = build.name.clone();
     let hint = build.install_hint.clone();
     let url = build.install_url.clone();
+    let auto_install = build.can_auto_install();
+    let mut install = false;
     let mut open = false;
     let mut close = false;
     egui::Window::new("Install runtime")
@@ -2434,19 +3213,40 @@ fn draw_install_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
         .show(ctx, |ui| {
             ui.set_min_width(440.0);
             ui.label(format!("{name} is not installed."));
-            ui.add_space(4.0);
-            ui.label(hint);
+            if !hint.trim().is_empty() {
+                ui.add_space(4.0);
+                ui.label(hint);
+            }
+            if auto_install {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "This runs the installer in the background and streams output to the log drawer. It may take several minutes.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Open project page").clicked() {
+                if auto_install && ui.button("Install").clicked() {
+                    install = true;
+                }
+                if !url.trim().is_empty() && ui.button("Open project page").clicked() {
                     open = true;
                 }
-                if ui.button("Close").clicked() {
+                let close_label = if auto_install { "Not now" } else { "Close" };
+                if ui.button(close_label).clicked() {
                     close = true;
                 }
             });
         });
-    if open {
+    if install {
+        state.install_prompt = None;
+        state.actions.push(Action::InstallBuild {
+            build_id: build.id.clone(),
+        });
+    } else if open {
         state.install_prompt = None;
         state.actions.push(Action::OpenUrl(url));
     } else if close {

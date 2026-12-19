@@ -711,7 +711,7 @@ fn build_download_refuses_existing_folder() {
     let dest = temp.path.join("Vodka");
     fs::create_dir_all(&dest).unwrap();
     fs::write(dest.join("save.ini"), b"keep").unwrap();
-    let err = updater::download_build("owner/repo", "*.tar.gz", &dest).unwrap_err();
+    let err = updater::download_build("owner/repo", "*.tar.gz", "", &dest).unwrap_err();
     assert!(err.contains("already exists and is not empty"));
     assert_eq!(fs::read(dest.join("save.ini")).unwrap(), b"keep");
 }
@@ -775,17 +775,215 @@ fn default_registry_has_live_release_sources() {
     assert_eq!(larp.download.repo, "https://git.larpcity.xyz/larpcity/larp");
     assert_eq!(larp.update.repo, "https://git.larpcity.xyz/larpcity/larp");
     let larp_amd = find("larp-amd");
-    assert!(!larp_amd.download_available());
+    assert!(larp_amd.download_available());
+    assert!(!larp_amd.download.linux_wrapper_url.is_empty());
     assert_eq!(
         larp_amd.update.repo,
         "https://git.gtahub.st/github/iceboerg00--larp-amd"
     );
     let kovak = find("kovak");
+    assert!(kovak.download_available());
     assert_eq!(kovak.update.repo, "Diegodevcpp/Kovak");
     assert_eq!(kovak.update.asset_glob, "kovak-win64.zip");
     assert_eq!(kovak.version.file, "CHANGELOG.md");
     let pengvin = find("pengvin");
     assert!(pengvin.update.repo.is_empty());
+    assert!(!pengvin.update.command.is_empty());
+    assert!(pengvin.has_update());
+    assert!(pengvin.can_auto_install());
+    assert_eq!(pengvin.portwatch, "pengvin");
+    assert_eq!(pengvin.version.file, "channel");
+}
+
+#[test]
+#[ignore = "downloads and installs all 5 builds into isolated temp dirs"]
+fn live_auto_install_all_five_builds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
+    let temp = temp("live-install-all");
+    let dummy_game = temp.path.join("dummy-game");
+    fs::create_dir_all(&dummy_game).unwrap();
+
+    for id in ["larp", "larp-amd", "vodka", "kovak"] {
+        let build = registry
+            .builds
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("missing build {id}"));
+        let dest = temp.path.join(id);
+        eprintln!(
+            "[{id}] downloading from {} ({}) wrapper={}",
+            build.download.repo, build.download.asset_glob, build.download.linux_wrapper_url
+        );
+        let tag = updater::download_build(
+            &build.download.repo,
+            &build.download.asset_glob,
+            &build.download.linux_wrapper_url,
+            &dest,
+        )
+        .unwrap_or_else(|err| panic!("[{id}] download_build failed: {err}"));
+        assert!(!tag.is_empty(), "[{id}] empty tag");
+        let values = model::BuildValues {
+            path: dest.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert!(
+            !model::build_missing(build, &values),
+            "[{id}] build_missing returned true after install at {}",
+            dest.display()
+        );
+        let run_sh = dest.join(&build.linux_dir).join("run.sh");
+        let mode = fs::metadata(&run_sh).unwrap().permissions().mode();
+        assert!(
+            mode & 0o111 != 0,
+            "[{id}] {} is not executable (mode {mode:o})",
+            run_sh.display()
+        );
+        let detected_version = model::build_version(build, &values);
+        assert!(
+            !detected_version.is_empty(),
+            "[{id}] build_version returned empty after install"
+        );
+        let help = std::process::Command::new(&run_sh)
+            .arg("--help")
+            .current_dir(&dest)
+            .output()
+            .unwrap_or_else(|err| {
+                panic!("[{id}] failed to run {} --help: {err}", run_sh.display())
+            });
+        eprintln!(
+            "[{id}] OK tag={tag} version={detected_version:?} run.sh --help status={}",
+            help.status
+        );
+        assert!(
+            help.status.success(),
+            "[{id}] run.sh --help failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&help.stdout),
+            String::from_utf8_lossy(&help.stderr)
+        );
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    // Isolated PengVIn auto-install test (short path so Radicle's control.sock
+    // stays well below Linux's 108-byte UNIX_PATH_MAX).
+    let pengvin = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "pengvin")
+        .expect("missing pengvin build");
+    let test_home = std::path::PathBuf::from(format!("/tmp/pv-t-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&test_home);
+    let data_home = test_home.join(".local/share");
+    let config_home = test_home.join(".config");
+    let cache_home = test_home.join(".cache");
+    fs::create_dir_all(&data_home).unwrap();
+    fs::create_dir_all(&config_home).unwrap();
+    fs::create_dir_all(&cache_home).unwrap();
+
+    struct RadStopGuard(std::path::PathBuf);
+    impl Drop for RadStopGuard {
+        fn drop(&mut self) {
+            let rad = self.0.join(".radicle/bin/rad");
+            if rad.is_file() {
+                let _ = std::process::Command::new(&rad)
+                    .args(["node", "stop"])
+                    .env("HOME", &self.0)
+                    .env("RAD_HOME", self.0.join(".radicle"))
+                    .output();
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _rad_guard = RadStopGuard(test_home.clone());
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let cargo_bin = "/home/cryptorial/.cargo/bin";
+    let test_path = format!("{cargo_bin}:{orig_path}");
+    eprintln!(
+        "[pengvin] running isolated installer in {}",
+        test_home.display()
+    );
+    let status = std::process::Command::new("sh")
+        .args(["-c", pengvin.installer.trim()])
+        .current_dir(&test_home)
+        .env("HOME", &test_home)
+        .env("XDG_DATA_HOME", &data_home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env("CARGO_HOME", "/home/cryptorial/.cargo")
+        .env("RUSTUP_HOME", "/home/cryptorial/.rustup")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("PATH", &test_path)
+        .status()
+        .expect("failed to launch pengvin installer");
+    assert!(status.success(), "[pengvin] installer exited with {status}");
+
+    let current_dir = data_home.join("PengVIn/current");
+    let bin = current_dir.join("pengvin");
+    assert!(
+        bin.is_file(),
+        "[pengvin] binary missing at {}",
+        bin.display()
+    );
+    let mode = fs::metadata(&bin).unwrap().permissions().mode();
+    assert!(mode & 0o111 != 0, "[pengvin] binary not executable");
+    assert!(
+        !cache_home.join("lucid-pengvin-src").exists(),
+        "[pengvin] temp clone dir was not cleaned up"
+    );
+    let ver_out = std::process::Command::new(&bin)
+        .arg("--version")
+        .output()
+        .expect("failed to run pengvin --version");
+    assert!(ver_out.status.success(), "[pengvin] --version failed");
+    let values = model::BuildValues {
+        path: current_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let detected = model::build_version(pengvin, &values);
+    assert_eq!(
+        detected.len(),
+        7,
+        "[pengvin] unexpected version {detected:?}"
+    );
+    eprintln!(
+        "[pengvin] OK version={detected} cli={}",
+        String::from_utf8_lossy(&ver_out.stdout).trim()
+    );
+}
+
+#[test]
+fn pengvin_version_extracts_short_commit() {
+    let temp = temp("pengvin-version");
+    fs::write(
+        temp.path.join("channel"),
+        "main bd66bedcb0c35edd55cee7e90a3a0a9e207dce47\n",
+    )
+    .unwrap();
+    let build = model::Build {
+        path: temp.path.to_string_lossy().into_owned(),
+        version: model::VersionSpec {
+            file: "channel".to_string(),
+            regex: r"main\s+([0-9a-f]{7})".to_string(),
+        },
+        ..Default::default()
+    };
+    let state = model::BuildValues::default();
+    assert_eq!(model::build_version(&build, &state), "bd66bed");
+
+    fs::write(temp.path.join("CHANGELOG.md"), "## v1.3.0\n").unwrap();
+    let plain = model::Build {
+        path: temp.path.to_string_lossy().into_owned(),
+        version: model::VersionSpec {
+            file: "CHANGELOG.md".to_string(),
+            regex: r"v\d+\.\d+\.\d+".to_string(),
+        },
+        ..Default::default()
+    };
+    assert_eq!(model::build_version(&plain, &state), "v1.3.0");
 }
 
 #[test]
@@ -870,6 +1068,9 @@ fn ui_lays_out_without_a_window() {
     );
     let ctx = egui::Context::default();
     let mut state = ui::UiState::new(&ctx);
+    assert_eq!(state.page, ui::Page::Tracker);
+    assert!(!state.log_open);
+    state.page = ui::Page::Build;
     state.meta = Some(ui::BuildMeta {
         version: "v1.3.0".to_string(),
         path: "/tmp/build".to_string(),
@@ -932,8 +1133,20 @@ fn ui_lays_out_without_a_window() {
     state.download_prompt = None;
 
     state.downloading_build = Some("vodka".to_string());
-    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
     state.downloading_build = None;
+
+    state.install_prompt = Some("pengvin".to_string());
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.install_prompt = None;
+
+    state.installing_build = Some("pengvin".to_string());
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.installing_build = None;
+
+    state.updating_build = Some("pengvin".to_string());
+    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.updating_build = None;
 
     assert_eq!(state.status, "Ready");
 }
@@ -949,7 +1162,10 @@ fn ui_settings_tab_renders() {
     );
     let ctx = egui::Context::default();
     let mut state = ui::UiState::new(&ctx);
-    state.show_settings = true;
+    assert_eq!(state.page, ui::Page::Tracker);
+    assert!(!state.log_open);
+    state.page = ui::Page::Build;
+    state.page = ui::Page::Settings;
     state.sidebar_collapsed = false;
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -990,6 +1206,9 @@ fn ui_mods_tab_renders() {
     .unwrap();
     let ctx = egui::Context::default();
     let mut state = ui::UiState::new(&ctx);
+    assert_eq!(state.page, ui::Page::Tracker);
+    assert!(!state.log_open);
+    state.page = ui::Page::Build;
     state.portwatch = Some(snapshot);
     state.tab = ui::Tab::Mods;
     let input = egui::RawInput {
@@ -1046,16 +1265,17 @@ fn ui_tracker_tab_renders() {
                  "stats": {"stars": 0, "forks": 0, "openIssues": 0}}
             ]}"#,
         r#"{"updated": "2026-12-17T10:00:00Z", "builds": {
-            "vodka": {"name": "vodka", "status": "testing", "testers": 753, "fpsRange": [28.1, 29.6]},
-            "pengvin": {"name": "PengVIn", "status": "testing", "testers": 91, "fpsRange": [31.9, 36.2]}
+            "vodka": {"name": "vodka", "status": "testing", "testers": 753, "fpsRange": [28.1, 29.6], "lab": {"score": 93.4, "reached": "playable", "playable": true}},
+            "pengvin": {"name": "PengVIn", "status": "testing", "testers": 91, "fpsRange": [31.9, 36.2], "lab": {"score": 97.8, "reached": "playable", "playable": true}, "byOs": {"Linux": {"reports": 73, "fps": 32}}}
         }}"#,
         util::now_epoch(),
     )
     .unwrap();
     let ctx = egui::Context::default();
     let mut state = ui::UiState::new(&ctx);
+    assert_eq!(state.page, ui::Page::Tracker);
+    assert!(!state.log_open);
     state.portwatch = Some(snapshot);
-    state.tab = ui::Tab::Tracker;
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -1094,6 +1314,9 @@ fn ui_alerts_render() {
     );
     let ctx = egui::Context::default();
     let mut state = ui::UiState::new(&ctx);
+    assert_eq!(state.page, ui::Page::Tracker);
+    assert!(!state.log_open);
+    state.page = ui::Page::Build;
     state.alert = Some(ui::Alert {
         title: "Test".to_string(),
         text: "Something happened".to_string(),
@@ -1161,4 +1384,70 @@ fn play_path_dry_run_does_not_crash() {
         }
     }
     panic!("dry-run did not finish within 180s");
+}
+
+#[test]
+fn pengvin_auto_install_and_spawn_process() {
+    let temp = temp("auto-install");
+    let core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    let pengvin = core
+        .builds
+        .iter()
+        .find(|b| b.id == "pengvin")
+        .expect("pengvin build missing");
+    assert!(pengvin.can_auto_install());
+    assert!(pengvin.install_available());
+
+    let custom = model::Build {
+        installer: "echo ok".to_string(),
+        ..Default::default()
+    };
+    assert!(custom.can_auto_install());
+    assert!(custom.install_available());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = egui::Context::default();
+    let pid = std::sync::Arc::new(std::sync::Mutex::new(None));
+    crate::spawn_process(
+        vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo installer-line".to_string(),
+        ],
+        std::collections::BTreeMap::new(),
+        Some(temp.path.clone()),
+        false,
+        tx,
+        ctx,
+        pid.clone(),
+        |code| crate::Event::InstallFinished {
+            build_id: "pengvin".to_string(),
+            code,
+        },
+    )
+    .expect("spawn_process failed");
+
+    let mut saw_log = false;
+    let mut finished_code = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(crate::Event::Log(line)) if line == "installer-line" => saw_log = true,
+            Ok(crate::Event::InstallFinished { build_id, code }) => {
+                assert_eq!(build_id, "pengvin");
+                finished_code = code;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => panic!("timed out waiting for spawn_process"),
+        }
+    }
+    assert!(saw_log);
+    assert_eq!(finished_code, Some(0));
+    assert!(pid.lock().unwrap().is_none());
 }

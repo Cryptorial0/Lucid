@@ -185,6 +185,34 @@ pub struct GtaProgress {
     pub story: f64,
     pub render: f64,
     pub fps: f64,
+    #[serde(rename = "vramGb")]
+    pub vram_gb: Option<f64>,
+    #[serde(rename = "ramGb")]
+    pub ram_gb: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LabProgress {
+    #[serde(deserialize_with = "null_as_default")]
+    pub score: f64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub reached: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub playable: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub tracks: LabTracks,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LabTracks {
+    #[serde(deserialize_with = "null_as_default")]
+    pub perf: f64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub render: f64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub memory: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -204,18 +232,29 @@ pub struct EffortStats {
 impl Effort {
     /// `owner/repo` when the repo field looks like a GitHub slug.
     pub fn repo_url(&self) -> Option<String> {
-        let repo = self.repo.as_deref().unwrap_or("").trim();
-        if repo.is_empty() {
-            return None;
-        }
-        let parts: Vec<&str> = repo.split('/').collect();
-        if parts.len() == 2 && !parts[0].contains('.') && !parts[0].contains(':') {
-            Some(format!("https://github.com/{repo}"))
-        } else if repo.starts_with("http://") || repo.starts_with("https://") {
-            Some(repo.to_string())
-        } else {
-            None
-        }
+        repo_to_url(self.repo.as_deref())
+    }
+}
+
+fn repo_to_url(raw: Option<&str>) -> Option<String> {
+    let repo = raw.unwrap_or("").trim();
+    if repo.is_empty() {
+        return None;
+    }
+    if repo.starts_with("http://") || repo.starts_with("https://") {
+        return Some(repo.to_string());
+    }
+    if repo.starts_with("rad:") {
+        let rid = repo.split('@').next().unwrap_or(repo);
+        return Some(format!(
+            "https://radicle.network/nodes/iris.radicle.network/{rid}"
+        ));
+    }
+    let parts: Vec<&str> = repo.split('/').collect();
+    if parts.len() == 2 && !parts[0].contains('.') && !parts[0].contains(':') {
+        Some(format!("https://github.com/{repo}"))
+    } else {
+        None
     }
 }
 
@@ -287,10 +326,18 @@ pub struct Community {
 pub struct BuildStats {
     pub name: String,
     pub repo: Option<String>,
+    #[serde(rename = "effortId", deserialize_with = "null_as_default")]
+    pub effort_id: String,
     pub status: String,
     pub testers: u64,
+    #[serde(rename = "worksShare")]
+    pub works_share: Option<f64>,
+    #[serde(rename = "crashesPerHour")]
+    pub crashes_per_hour: Option<f64>,
     #[serde(rename = "fpsRange")]
     pub fps_range: Option<Vec<f64>>,
+    pub gta: GtaProgress,
+    pub lab: Option<LabProgress>,
     #[serde(rename = "byVendor")]
     pub by_vendor: BTreeMap<String, VendorStats>,
     #[serde(rename = "byOs")]
@@ -305,6 +352,20 @@ pub struct VendorStats {
 }
 
 impl BuildStats {
+    pub fn repo_url(&self) -> Option<String> {
+        repo_to_url(self.repo.as_deref())
+    }
+
+    pub fn has_os(&self, os: &str) -> bool {
+        self.by_os
+            .iter()
+            .any(|(key, stats)| key.eq_ignore_ascii_case(os) && stats.reports > 0)
+    }
+
+    pub fn lab_score(&self) -> f64 {
+        self.lab.as_ref().map(|lab| lab.score).unwrap_or(0.0)
+    }
+
     pub fn vendor_fps(&self, vendor: &str) -> Option<f64> {
         self.by_vendor
             .iter()
@@ -505,7 +566,9 @@ pub fn load(portwatch_dir: &Path, force: bool) -> Result<LoadResult, String> {
     let cached = read_cache(&path);
     if !force {
         if let Some(snapshot) = &cached {
-            if util::now_epoch() - snapshot.fetched_at < TTL_SECS {
+            let schema_ok = snapshot.community.builds.is_empty()
+                || snapshot.community.builds.values().any(|b| b.lab.is_some());
+            if util::now_epoch() - snapshot.fetched_at < TTL_SECS && schema_ok {
                 return Ok(LoadResult {
                     snapshot: snapshot.clone(),
                     from_cache: true,

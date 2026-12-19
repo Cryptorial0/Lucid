@@ -653,11 +653,77 @@ fn extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|err| format!("extract {}: {err}", archive_path.display()))
 }
 
+fn find_content_root(extract_dir: &Path) -> Result<PathBuf, String> {
+    let entries: Vec<PathBuf> = fs::read_dir(extract_dir)
+        .map_err(|err| format!("read {}: {err}", extract_dir.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            !path
+                .file_name()
+                .map(|name| name == "__MACOSX")
+                .unwrap_or(false)
+        })
+        .collect();
+    if entries.len() == 1 && entries[0].is_dir() {
+        Ok(entries[0].clone())
+    } else {
+        Ok(extract_dir.to_path_buf())
+    }
+}
+
+fn fetch_linux_wrapper(contents_url: &str, dest_linux_dir: &Path) -> Result<(), String> {
+    let temp = util::TempDir::new("wrapper-api");
+    let output = temp.path.join("contents.json");
+    download_file(contents_url, &output, "fetch linux wrapper listing", "30")?;
+    let body = fs::read_to_string(&output).map_err(|err| format!("read wrapper listing: {err}"))?;
+    let items: Vec<Value> =
+        serde_json::from_str(&body).map_err(|err| format!("parse linux wrapper listing: {err}"))?;
+    fs::create_dir_all(dest_linux_dir)
+        .map_err(|err| format!("{}: {err}", dest_linux_dir.display()))?;
+    for item in items {
+        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if kind != "file" {
+            continue;
+        }
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            continue;
+        }
+        let Some(url) = item
+            .get("download_url")
+            .and_then(|v| v.as_str())
+            .filter(|u| !u.is_empty())
+        else {
+            continue;
+        };
+        let target = dest_linux_dir.join(name);
+        download_file(url, &target, "download linux wrapper file", "60")?;
+    }
+    if !dest_linux_dir.join("run.sh").is_file() {
+        return Err(format!(
+            "Linux wrapper at {contents_url} did not contain run.sh"
+        ));
+    }
+    Ok(())
+}
+
 /// Download and extract a fresh build from the newest matching release asset.
-/// Supports .zip and .tar.gz/.tgz archives that contain `linux/run.sh`.
+/// Supports .zip and .tar.gz/.tgz archives that contain `linux/run.sh`, or fall
+/// back to `linux_wrapper_url` when the archive omits the Linux wrapper.
 /// Extraction happens beside the destination and is renamed into place only
 /// after it is complete; an existing non-empty folder is never overwritten.
-pub fn download_build(repo: &str, asset_glob: &str, dest: &Path) -> Result<String, String> {
+pub fn download_build(
+    repo: &str,
+    asset_glob: &str,
+    linux_wrapper_url: &str,
+    dest: &Path,
+) -> Result<String, String> {
     if dest.exists() {
         let empty = fs::read_dir(dest)
             .map(|mut entries| entries.next().is_none())
@@ -689,7 +755,16 @@ pub fn download_build(repo: &str, asset_glob: &str, dest: &Path) -> Result<Strin
     } else {
         return Err(format!("Unsupported build archive: {}", asset.name));
     }
-    let root = find_build_root(&extract_dir)?;
+    let wrapper_url = linux_wrapper_url.trim();
+    let (root, needs_wrapper) = match find_build_root(&extract_dir) {
+        Ok(root) => (root, false),
+        Err(err) => {
+            if wrapper_url.is_empty() {
+                return Err(err);
+            }
+            (find_content_root(&extract_dir)?, true)
+        }
+    };
 
     let parent = dest
         .parent()
@@ -709,6 +784,12 @@ pub fn download_build(repo: &str, asset_glob: &str, dest: &Path) -> Result<Strin
     if let Err(err) = copy_tree_over(&root, &staging) {
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
+    }
+    if needs_wrapper {
+        if let Err(err) = fetch_linux_wrapper(wrapper_url, &staging.join("linux")) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err);
+        }
     }
     set_sh_exec_bits(&staging);
     if dest.exists() {

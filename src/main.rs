@@ -70,6 +70,14 @@ pub enum Event {
         build_id: String,
         result: Result<String, String>,
     },
+    InstallFinished {
+        build_id: String,
+        code: Option<i32>,
+    },
+    BuildCommandUpdated {
+        build_id: String,
+        code: Option<i32>,
+    },
 }
 
 pub enum CheckOutcome {
@@ -453,7 +461,7 @@ impl App {
             path: path.display().to_string(),
             run_missing,
             supports_install,
-            has_update: !build.update.repo.trim().is_empty(),
+            has_update: build.has_update(),
             native,
         });
     }
@@ -593,6 +601,7 @@ impl App {
     }
 
     fn show_alert(&mut self, title: &str, text: impl Into<String>) {
+        self.ui.log_open = true;
         self.ui.alert = Some(Alert {
             title: title.to_string(),
             text: text.into(),
@@ -643,8 +652,15 @@ impl App {
                     self.ui.splash_started = None;
                     *self.ui.pid.lock().unwrap() = None;
                     self.ui.status = match code {
-                        Some(code) => format!("Exited with code {code}"),
-                        None => "Exited (terminated by a signal)".to_string(),
+                        Some(0) => "Exited with code 0".to_string(),
+                        Some(code) => {
+                            self.ui.log_open = true;
+                            format!("Exited with code {code}")
+                        }
+                        None => {
+                            self.ui.log_open = true;
+                            "Exited (terminated by a signal)".to_string()
+                        }
                     };
                     self.refresh_meta();
                     self.ui.saves_info_pending = false;
@@ -765,6 +781,7 @@ impl App {
                         Err(err) => {
                             self.ui.portwatch_error = Some(err.clone());
                             self.ui.push_log(format!("[portwatch] {err}"));
+                            self.ui.log_open = true;
                         }
                     }
                 }
@@ -907,6 +924,87 @@ impl App {
                         }
                     }
                 }
+                Event::InstallFinished { build_id, code } => {
+                    self.ui.installing_build = None;
+                    *self.ui.pid.lock().unwrap() = None;
+                    self.refresh_meta();
+                    let name = self
+                        .core
+                        .builds
+                        .iter()
+                        .find(|build| build.id == build_id)
+                        .map(|build| build.name.clone())
+                        .unwrap_or_else(|| build_id.clone());
+                    let missing = self
+                        .core
+                        .builds
+                        .iter()
+                        .find(|build| build.id == build_id)
+                        .map(|build| model::build_missing(build, &self.core.values(&build.id)))
+                        .unwrap_or(true);
+                    match (code, missing) {
+                        (Some(0), false) => {
+                            self.ui.status = format!("Installed {name}");
+                            self.ui.push_log(format!("[install] Installed {name}"));
+                        }
+                        (Some(0), true) => {
+                            let msg = format!(
+                                "{name} installer exited 0, but the expected binary was not found."
+                            );
+                            self.ui.status = format!("{name} install incomplete");
+                            self.ui.push_log(format!("[install] {msg}"));
+                            self.show_alert("Install incomplete", msg);
+                        }
+                        (code, _) => {
+                            let detail = match code {
+                                Some(c) => format!("{name} installer exited with code {c}."),
+                                None => format!("{name} installer was terminated by a signal."),
+                            };
+                            self.ui.status = format!("{name} install failed");
+                            self.ui.push_log(format!("[install] {detail}"));
+                            self.show_alert("Install failed", detail);
+                        }
+                    }
+                }
+                Event::BuildCommandUpdated { build_id, code } => {
+                    self.ui.updating_build = None;
+                    *self.ui.pid.lock().unwrap() = None;
+                    self.refresh_meta();
+                    let name = self
+                        .core
+                        .builds
+                        .iter()
+                        .find(|build| build.id == build_id)
+                        .map(|build| build.name.clone())
+                        .unwrap_or_else(|| build_id.clone());
+                    let ver = self
+                        .core
+                        .builds
+                        .iter()
+                        .find(|build| build.id == build_id)
+                        .map(|build| model::build_version(build, &self.core.values(&build.id)))
+                        .unwrap_or_default();
+                    match code {
+                        Some(0) => {
+                            let status = if ver.is_empty() {
+                                format!("Updated {name}")
+                            } else {
+                                format!("Updated {name} ({ver})")
+                            };
+                            self.ui.status = status.clone();
+                            self.ui.push_log(format!("[updater] {status}"));
+                        }
+                        code => {
+                            let detail = match code {
+                                Some(c) => format!("{name} updater exited with code {c}."),
+                                None => format!("{name} updater was terminated by a signal."),
+                            };
+                            self.ui.status = format!("{name} update failed");
+                            self.ui.push_log(format!("[updater] {detail}"));
+                            self.show_alert("Update failed", detail);
+                        }
+                    }
+                }
             }
         }
     }
@@ -932,6 +1030,7 @@ impl App {
             Action::CheckSelfUpdate => self.check_lucid_update(true),
             Action::ApplySelfUpdate(info) => self.apply_lucid_update(info),
             Action::DownloadBuild { build_id } => self.download_build_by_id(&build_id),
+            Action::InstallBuild { build_id } => self.install_build_by_id(&build_id),
             Action::BackupNow => self.backup_now(),
             Action::RestorePrompt => self.restore_prompt(),
             Action::Restore(path) => self.restore_now(path),
@@ -987,6 +1086,14 @@ impl App {
     fn start_run(&mut self, dry: bool) {
         if self.ui.running {
             self.show_alert("Busy", "A process is already running.");
+            return;
+        }
+        if self.ui.installing_build.is_some() {
+            self.show_alert("Busy", "Wait for the current installation to finish.");
+            return;
+        }
+        if self.ui.updating_build.is_some() {
+            self.show_alert("Busy", "Wait for the current update to finish.");
             return;
         }
         let Some(build) = self.core.active_build().cloned() else {
@@ -1082,6 +1189,14 @@ impl App {
     fn run_setup(&mut self, flag: &str) {
         if self.ui.running {
             self.show_alert("Busy", "A process is already running.");
+            return;
+        }
+        if self.ui.installing_build.is_some() {
+            self.show_alert("Busy", "Wait for the current installation to finish.");
+            return;
+        }
+        if self.ui.updating_build.is_some() {
+            self.show_alert("Busy", "Wait for the current update to finish.");
             return;
         }
         let Some(build) = self.core.active_build().cloned() else {
@@ -1323,6 +1438,14 @@ impl App {
             self.show_alert("Busy", "A build download is already in progress.");
             return;
         }
+        if self.ui.installing_build.is_some() {
+            self.show_alert("Busy", "An installation is already in progress.");
+            return;
+        }
+        if self.ui.updating_build.is_some() {
+            self.show_alert("Busy", "Wait for the current update to finish.");
+            return;
+        }
         let Some(build) = self
             .core
             .builds
@@ -1347,6 +1470,7 @@ impl App {
         let target = model::build_path(&build, &values);
         let repo = build.download.repo.trim().to_string();
         let asset_glob = build.download.asset_glob.trim().to_string();
+        let wrapper_url = build.download.linux_wrapper_url.trim().to_string();
         let name = build.name.clone();
         self.ui.download_prompt = None;
         self.ui.downloading_build = Some(build.id.clone());
@@ -1362,10 +1486,71 @@ impl App {
         let ctx = self.ctx.clone();
         let build_id = build.id.clone();
         std::thread::spawn(move || {
-            let result = updater::download_build(&repo, &asset_glob, &target);
+            let result = updater::download_build(&repo, &asset_glob, &wrapper_url, &target);
             let _ = tx.send(Event::BuildDownloaded { build_id, result });
             ctx.request_repaint();
         });
+    }
+
+    fn install_build_by_id(&mut self, build_id: &str) {
+        if self.ui.running {
+            self.show_alert("Busy", "Stop the game before installing a build.");
+            return;
+        }
+        if self.ui.downloading_build.is_some() {
+            self.show_alert("Busy", "Wait for the active download to finish.");
+            return;
+        }
+        if self.ui.installing_build.is_some() {
+            self.show_alert("Busy", "An installation is already in progress.");
+            return;
+        }
+        if self.ui.updating_build.is_some() {
+            self.show_alert("Busy", "Wait for the current update to finish.");
+            return;
+        }
+        let Some(build) = self
+            .core
+            .builds
+            .iter()
+            .find(|build| build.id == build_id)
+            .cloned()
+        else {
+            self.show_alert(
+                "Build missing",
+                format!("No registry entry for {build_id}."),
+            );
+            return;
+        };
+        if !build.can_auto_install() {
+            self.show_alert(
+                "No installer",
+                format!("{} has no automated installer configured.", build.name),
+            );
+            return;
+        }
+        let script = build.installer.trim().to_string();
+        let name = build.name.clone();
+        self.ui.install_prompt = None;
+        self.ui.installing_build = Some(build.id.clone());
+        self.ui.status = format!("Installing {name}...");
+        self.ui
+            .push_log(format!("[install] Running {name} installer"));
+        let id = build.id.clone();
+        if let Err(err) = spawn_process(
+            vec!["sh".to_string(), "-c".to_string(), script],
+            BTreeMap::new(),
+            Some(model::home_dir()),
+            false,
+            self.tx.clone(),
+            self.ctx.clone(),
+            self.ui.pid.clone(),
+            move |code| Event::InstallFinished { build_id: id, code },
+        ) {
+            self.ui.installing_build = None;
+            self.ui.status = format!("{name} install failed");
+            self.show_alert("Install failed", err);
+        }
     }
 
     fn check_lucid_update(&mut self, manual: bool) {
@@ -1418,6 +1603,55 @@ impl App {
         let Some(build) = self.core.active_build().cloned() else {
             return;
         };
+        let command = build.update.command.trim().to_string();
+        if !command.is_empty() {
+            if self.ui.running {
+                self.show_alert("Busy", "Stop the running process before updating.");
+                return;
+            }
+            if self.ui.downloading_build.is_some() {
+                self.show_alert("Busy", "Wait for the active download to finish.");
+                return;
+            }
+            if self.ui.installing_build.is_some() {
+                self.show_alert("Busy", "Wait for the current installation to finish.");
+                return;
+            }
+            if self.ui.updating_build.is_some() {
+                self.show_alert("Busy", "An update is already in progress.");
+                return;
+            }
+            let values = self.core.values(&build.id);
+            if model::build_missing(&build, &values) {
+                self.show_alert(
+                    "Build not installed",
+                    format!("Install {} before updating it.", build.name),
+                );
+                return;
+            }
+            let script = format!("export PATH=\"$HOME/.radicle/bin:$PATH\"; {command}");
+            let name = build.name.clone();
+            let id = build.id.clone();
+            self.ui.updating_build = Some(id.clone());
+            self.ui.status = format!("Updating {name}...");
+            self.ui
+                .push_log(format!("[updater] Running {name} updater"));
+            if let Err(err) = spawn_process(
+                vec!["sh".to_string(), "-c".to_string(), script],
+                BTreeMap::new(),
+                Some(model::home_dir()),
+                false,
+                self.tx.clone(),
+                self.ctx.clone(),
+                self.ui.pid.clone(),
+                move |code| Event::BuildCommandUpdated { build_id: id, code },
+            ) {
+                self.ui.updating_build = None;
+                self.ui.status = format!("{name} update failed");
+                self.show_alert("Update failed", err);
+            }
+            return;
+        }
         let repo = build.update.repo.trim().to_string();
         if repo.is_empty() {
             self.show_alert(
@@ -1685,12 +1919,18 @@ fn apply_style(ctx: &egui::Context) {
     visuals.override_text_color = Some(ui::TEXT);
     visuals.widgets.inactive.bg_fill = ui::RAISED;
     visuals.widgets.inactive.weak_bg_fill = ui::RAISED;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, ui::HAIRLINE);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 42, 50);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(44, 42, 50);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
+    visuals.widgets.hovered.bg_fill = ui::SURFACE_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = ui::SURFACE_HOVER;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ui::CARD_BORDER);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
     visuals.widgets.active.bg_fill = Color32::from_rgb(52, 50, 58);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ui::ACCENT);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(7);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, ui::MUTED);
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 107, 94, 70);
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, ui::ACCENT);
@@ -1725,6 +1965,32 @@ fn spawn_run(
     ctx: egui::Context,
     pid_slot: Arc<std::sync::Mutex<Option<u32>>>,
 ) -> Result<(), String> {
+    spawn_process(
+        cmd,
+        env,
+        None,
+        watch_first_frame,
+        tx,
+        ctx,
+        pid_slot,
+        Event::RunFinished,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_process<F>(
+    cmd: Vec<String>,
+    env: BTreeMap<String, String>,
+    cwd: Option<PathBuf>,
+    watch_first_frame: bool,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+    pid_slot: Arc<std::sync::Mutex<Option<u32>>>,
+    on_finish: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Option<i32>) -> Event + Send + 'static,
+{
     if cmd.is_empty() {
         return Err("empty command".to_string());
     }
@@ -1742,10 +2008,11 @@ fn spawn_run(
         }
     }
 
+    let work_dir = cwd.unwrap_or_else(|| path.parent().unwrap_or(Path::new(".")).to_path_buf());
     let mut command = Command::new(&program);
     command
         .args(&cmd[1..])
-        .current_dir(path.parent().unwrap_or(Path::new(".")))
+        .current_dir(work_dir)
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1785,7 +2052,7 @@ fn spawn_run(
         }
         *pid_slot.lock().unwrap() = None;
         let code = status.ok().and_then(|status| status.code());
-        let _ = tx.send(Event::RunFinished(code));
+        let _ = tx.send(on_finish(code));
         ctx.request_repaint();
     });
     Ok(())
