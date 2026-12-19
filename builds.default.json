@@ -27,11 +27,13 @@
       ],
       "download": {
         "repo": "https://git.larpcity.xyz/larpcity/larp",
-        "asset_glob": "larp-*-linux*FULL.zip"
+        "asset_glob": "larp-*-linux*FULL.zip",
+        "win_asset_glob": "larp-*-windows-FULL.zip"
       },
       "update": {
         "repo": "https://git.larpcity.xyz/larpcity/larp",
         "asset_glob": "larp-*-linux-linux-UPDATE.zip",
+        "win_asset_glob": "larp-*-windows-UPDATE.zip",
         "preserve": ["bin/d3d12.dll", "bin/d3d12core.dll"],
         "clear_cache": []
       },
@@ -106,7 +108,8 @@
       ],
       "download": {
         "repo": "skuza-oss/vodka",
-        "asset_glob": "vodka-linux-*.tar.gz"
+        "asset_glob": "vodka-linux-*.tar.gz",
+        "win_asset_glob": "vodka-win64.zip"
       },
       "update": {
         "repo": "skuza-oss/vodka",

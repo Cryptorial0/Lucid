@@ -20,7 +20,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1273,16 +1275,36 @@ impl App {
     fn stop_process(&mut self) {
         let pid = *self.ui.pid.lock().unwrap();
         if let Some(pid) = pid {
-            let result = unsafe { libc::killpg(pid as i32, libc::SIGTERM) };
-            if result == 0 {
-                self.ui.push_log(
-                    "[launcher] Sent SIGTERM to the process group"
-                        .to_string()
-                        .as_str(),
-                );
-            } else {
-                let err = std::io::Error::last_os_error();
-                self.ui.push_log(format!("[launcher] Stop failed: {err}"));
+            #[cfg(unix)]
+            {
+                let result = unsafe { libc::killpg(pid as i32, libc::SIGTERM) };
+                if result == 0 {
+                    self.ui
+                        .push_log("[launcher] Sent SIGTERM to the process group");
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    self.ui.push_log(format!("[launcher] Stop failed: {err}"));
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                match Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(0x0800_0000)
+                    .status()
+                {
+                    Ok(status) if status.success() => {
+                        self.ui.push_log("[launcher] Terminated process tree");
+                    }
+                    Ok(status) => {
+                        self.ui
+                            .push_log(format!("[launcher] Stop exited with {status}"));
+                    }
+                    Err(err) => {
+                        self.ui.push_log(format!("[launcher] Stop failed: {err}"));
+                    }
+                }
             }
         }
     }
@@ -1503,7 +1525,7 @@ impl App {
         let values = self.core.values(&build.id);
         let target = model::build_path(&build, &values);
         let repo = build.download.repo.trim().to_string();
-        let asset_glob = build.download.asset_glob.trim().to_string();
+        let asset_glob = build.download.effective_asset_glob().to_string();
         let wrapper_url = build.download.linux_wrapper_url.trim().to_string();
         let name = build.name.clone();
         self.ui.download_prompt = None;
@@ -1700,7 +1722,7 @@ impl App {
         }
         let values = self.core.values(&build.id);
         let installed = model::build_version(&build, &values);
-        let asset_glob = build.update.asset_glob.clone();
+        let asset_glob = build.update.effective_asset_glob().to_string();
         let build_id = build.id.clone();
         let build_name = build.name.clone();
         let tx = self.tx.clone();
@@ -1771,10 +1793,22 @@ impl App {
             return;
         };
         let path = PathBuf::from(&folder);
-        if !path.join("linux").join("run.sh").is_file() {
+        let valid = if cfg!(windows) {
+            ["larp.exe", "vodka.exe", "kovak.exe"]
+                .iter()
+                .any(|exe| path.join(exe).is_file())
+        } else {
+            path.join("linux").join("run.sh").is_file()
+        };
+        if !valid {
+            let expected = if cfg!(windows) {
+                "larp.exe / vodka.exe / kovak.exe"
+            } else {
+                "linux/run.sh"
+            };
             self.show_alert(
                 "Not a build",
-                format!("{folder}/linux/run.sh was not found in that folder."),
+                format!("{expected} was not found in {folder}."),
             );
             return;
         }
@@ -1887,8 +1921,17 @@ impl eframe::App for App {
         self.stop_drpc();
         let pid = *self.ui.pid.lock().unwrap();
         if let Some(pid) = pid {
+            #[cfg(unix)]
             unsafe {
                 libc::killpg(pid as i32, libc::SIGTERM);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(0x0800_0000)
+                    .status();
             }
         }
     }
@@ -2030,6 +2073,7 @@ where
     }
     let program = cmd[0].clone();
     let path = PathBuf::from(&program);
+    #[cfg(unix)]
     if program.ends_with(".sh") {
         if let Ok(metadata) = fs::metadata(&path) {
             use std::os::unix::fs::PermissionsExt;
@@ -2051,7 +2095,13 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
 
     let mut child = command
         .spawn()
@@ -2233,6 +2283,7 @@ fn generic_template() -> Value {
     })
 }
 
+#[cfg(unix)]
 fn acquire_lock(path: &Path) -> Option<File> {
     let file = OpenOptions::new()
         .create(true)
@@ -2247,6 +2298,19 @@ fn acquire_lock(path: &Path) -> Option<File> {
     } else {
         None
     }
+}
+
+#[cfg(windows)]
+fn acquire_lock(path: &Path) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+        .ok()
 }
 
 fn window_icon() -> Option<egui::IconData> {

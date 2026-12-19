@@ -865,11 +865,12 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let current = core.settings.current_build.clone();
     let builds: Vec<Build> = core.builds.clone();
     for build in &builds {
-        if core
-            .settings
-            .hide_legacy_builds
-            .iter()
-            .any(|id| id == &build.id)
+        if (cfg!(windows) && build.id == "pengvin")
+            || core
+                .settings
+                .hide_legacy_builds
+                .iter()
+                .any(|id| id == &build.id)
         {
             continue;
         }
@@ -2316,7 +2317,7 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
     let meta = state.meta.clone();
     let vals: &mut BuildValues = core.settings.builds.entry(build_id.clone()).or_default();
 
-    if !build.is_native() {
+    if !build.is_native() && !cfg!(windows) {
         egui::Frame::new()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0_f32, HAIRLINE))

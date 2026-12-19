@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 pub fn home_dir() -> PathBuf {
     match std::env::var_os("HOME") {
         Some(home) => PathBuf::from(home),
@@ -18,6 +19,21 @@ pub fn home_dir() -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+pub fn home_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home);
+    }
+    if let (Some(drive), Some(path)) = (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+    {
+        let mut combined = PathBuf::from(drive);
+        combined.push(path);
+        return combined;
+    }
+    PathBuf::from("C:\\")
+}
+
+#[cfg(unix)]
 pub fn config_home() -> PathBuf {
     match std::env::var_os("XDG_CONFIG_HOME") {
         Some(path) if !path.is_empty() => PathBuf::from(path),
@@ -25,10 +41,27 @@ pub fn config_home() -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+pub fn config_home() -> PathBuf {
+    match std::env::var_os("APPDATA") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => home_dir().join("AppData").join("Roaming"),
+    }
+}
+
+#[cfg(unix)]
 pub fn data_home() -> PathBuf {
     match std::env::var_os("XDG_DATA_HOME") {
         Some(path) if !path.is_empty() => PathBuf::from(path),
         _ => home_dir().join(".local").join("share"),
+    }
+}
+
+#[cfg(windows)]
+pub fn data_home() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => home_dir().join("AppData").join("Local"),
     }
 }
 
@@ -248,11 +281,23 @@ pub fn option_choice_label(option: &BuildOption, value: &str) -> String {
 pub struct UpdateSpec {
     pub repo: String,
     pub asset_glob: String,
+    /// Optional Windows-specific asset glob; falls back to `asset_glob`.
+    pub win_asset_glob: String,
     /// Optional native update command (run via `sh -c`) when the build
     /// updates itself instead of pulling a GitHub/Gitea release archive.
     pub command: String,
     pub preserve: Vec<String>,
     pub clear_cache: Vec<String>,
+}
+
+impl UpdateSpec {
+    pub fn effective_asset_glob(&self) -> &str {
+        #[cfg(windows)]
+        if !self.win_asset_glob.trim().is_empty() {
+            return self.win_asset_glob.trim();
+        }
+        self.asset_glob.trim()
+    }
 }
 
 /// Fresh-install source for a build that is not on disk yet.
@@ -261,9 +306,21 @@ pub struct UpdateSpec {
 pub struct DownloadSpec {
     pub repo: String,
     pub asset_glob: String,
+    /// Optional Windows-specific asset glob; falls back to `asset_glob`.
+    pub win_asset_glob: String,
     /// Optional Gitea/GitHub contents API URL for `linux/` wrapper scripts when
     /// a release archive omits `linux/run.sh` (e.g. archived Windows builds).
     pub linux_wrapper_url: String,
+}
+
+impl DownloadSpec {
+    pub fn effective_asset_glob(&self) -> &str {
+        #[cfg(windows)]
+        if !self.win_asset_glob.trim().is_empty() {
+            return self.win_asset_glob.trim();
+        }
+        self.asset_glob.trim()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -454,7 +511,19 @@ pub fn build_program(build: &Build, values: &BuildValues) -> PathBuf {
             return expand(first);
         }
     }
-    build_linux_dir(build, values).join("run.sh")
+    #[cfg(windows)]
+    {
+        let exe = if build.exe_hint.trim().is_empty() {
+            "larp.exe"
+        } else {
+            build.exe_hint.trim()
+        };
+        return build_path(build, values).join(exe);
+    }
+    #[cfg(unix)]
+    {
+        build_linux_dir(build, values).join("run.sh")
+    }
 }
 
 pub fn build_missing(build: &Build, values: &BuildValues) -> bool {
@@ -741,6 +810,16 @@ fn build_command_mode(
     let native = build.is_native();
     let mut cmd = if native {
         native_command(build, game_path, saves_dir, dry)
+    } else if cfg!(windows) {
+        let mut command = vec![
+            build_program(build, values).to_string_lossy().into_owned(),
+            "--execute".to_string(),
+            game_path.to_string(),
+        ];
+        if dry {
+            command.push("--dry-run".to_string());
+        }
+        command
     } else {
         let mut command = vec![
             build_linux_dir(build, values)

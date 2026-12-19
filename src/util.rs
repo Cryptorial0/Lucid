@@ -1,6 +1,7 @@
 //! Small helpers shared by the launcher: local time, sizes, wildcard matching,
 //! shell quoting, desktop dialogs and temporary directories.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ pub fn format_local(fmt: &str) -> String {
     format_epoch(now_epoch(), fmt)
 }
 
+#[cfg(unix)]
 pub fn format_epoch(secs: i64, fmt: &str) -> String {
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
@@ -49,6 +51,32 @@ pub fn format_epoch(secs: i64, fmt: &str) -> String {
         let bytes: Vec<u8> = buffer[..written].iter().map(|value| *value as u8).collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
+}
+
+#[cfg(windows)]
+pub fn format_epoch(secs: i64, fmt: &str) -> String {
+    // UTC civil calendar breakdown for Windows without extra time crates.
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    fmt.replace("%Y", &format!("{year:04}"))
+        .replace("%m", &format!("{m:02}"))
+        .replace("%d", &format!("{d:02}"))
+        .replace("%H", &format!("{hour:02}"))
+        .replace("%M", &format!("{minute:02}"))
+        .replace("%S", &format!("{second:02}"))
 }
 
 pub fn human_size(num: u64) -> String {
@@ -116,6 +144,7 @@ pub fn shell_join(args: &[String]) -> String {
         .join(" ")
 }
 
+#[cfg(unix)]
 pub fn open_path(path: &Path) -> Result<(), String> {
     Command::new("xdg-open")
         .arg(path)
@@ -124,6 +153,19 @@ pub fn open_path(path: &Path) -> Result<(), String> {
         .map_err(|err| format!("xdg-open {}: {err}", path.display()))
 }
 
+#[cfg(windows)]
+pub fn open_path(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("open {}: {err}", path.display()))
+}
+
+#[cfg(unix)]
 fn run_picker(command: &mut Command) -> Option<String> {
     let output = command.output().ok()?;
     if !output.status.success() {
@@ -139,6 +181,7 @@ fn run_picker(command: &mut Command) -> Option<String> {
 }
 
 /// Native folder picker through kdialog (KDE) or zenity (everything else).
+#[cfg(unix)]
 pub fn pick_folder(start: &Path) -> Option<String> {
     let start = start.to_string_lossy().to_string();
     let mut kdialog = Command::new("kdialog");
@@ -154,7 +197,16 @@ pub fn pick_folder(start: &Path) -> Option<String> {
     run_picker(&mut zenity)
 }
 
+#[cfg(windows)]
+pub fn pick_folder(start: &Path) -> Option<String> {
+    rfd::FileDialog::new()
+        .set_directory(start)
+        .pick_folder()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 /// Native `*.exe` picker with a folder fallback handled by the caller.
+#[cfg(unix)]
 pub fn pick_exe(start: &Path) -> Option<String> {
     let start = start.to_string_lossy().to_string();
     let mut kdialog = Command::new("kdialog");
@@ -174,6 +226,16 @@ pub fn pick_exe(start: &Path) -> Option<String> {
     run_picker(&mut zenity)
 }
 
+#[cfg(windows)]
+pub fn pick_exe(start: &Path) -> Option<String> {
+    rfd::FileDialog::new()
+        .set_directory(start)
+        .add_filter("Windows programs", &["exe"])
+        .pick_file()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(unix)]
 pub fn notify_error(title: &str, text: &str) {
     if Command::new("kdialog")
         .arg("--title")
@@ -199,6 +261,15 @@ pub fn notify_error(title: &str, text: &str) {
         return;
     }
     eprintln!("{title}: {text}");
+}
+
+#[cfg(windows)]
+pub fn notify_error(title: &str, text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(title)
+        .set_description(text)
+        .show();
 }
 
 pub fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), String> {

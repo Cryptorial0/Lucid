@@ -168,6 +168,7 @@ fn default_registry_is_valid() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn build_command_places_args_after_separator() {
     let build = sample_build();
@@ -256,6 +257,7 @@ fn native_command_substitutes_game_and_cli_options() {
     assert!(command.contains(&"display.fullscreen=true".to_string()));
 }
 
+#[cfg(unix)]
 #[test]
 fn arg_flag_goes_after_title_separator() {
     let build: Build = serde_json::from_value(json!({
@@ -679,6 +681,7 @@ fn lucid_self_update_version_compare() {
     assert!(updater::self_should_update("dev", "v1.0.0"));
 }
 
+#[cfg(unix)]
 #[test]
 fn self_update_installs_elf_atomically() {
     let temp = temp("self-install");
@@ -795,6 +798,7 @@ fn default_registry_has_live_release_sources() {
     assert_eq!(pengvin.version.file, "channel");
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "downloads and installs all 5 builds into isolated temp dirs"]
 fn live_auto_install_all_five_builds() {
@@ -1386,6 +1390,7 @@ fn play_path_dry_run_does_not_crash() {
     panic!("dry-run did not finish within 180s");
 }
 
+#[cfg(unix)]
 #[test]
 fn pengvin_auto_install_and_spawn_process() {
     let temp = temp("auto-install");

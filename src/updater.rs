@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const SELF_REPO: &str = "Cryptorial0/Lucid";
+#[cfg(unix)]
 pub const SELF_ASSET_GLOB: &str = "lucid-linux-*";
+#[cfg(windows)]
+pub const SELF_ASSET_GLOB: &str = "lucid-windows-*.exe";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Asset {
@@ -333,6 +336,7 @@ fn best_zip_asset(assets: &[Asset]) -> Option<&Asset> {
 }
 
 /// Find the folder inside an extracted archive that holds `linux/run.sh`.
+#[cfg(unix)]
 fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
     if extract_dir.join("linux").join("run.sh").is_file() {
         return Ok(extract_dir.to_path_buf());
@@ -357,6 +361,51 @@ fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
     }
     Err(format!(
         "The archive has no linux/run.sh inside it (checked {}).",
+        extract_dir.display()
+    ))
+}
+
+#[cfg(windows)]
+fn has_exe(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let p = entry.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false)
+        })
+}
+
+#[cfg(windows)]
+fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
+    if has_exe(extract_dir) {
+        return Ok(extract_dir.to_path_buf());
+    }
+    let read_dir = fs::read_dir(extract_dir)
+        .map_err(|err| format!("read {}: {err}", extract_dir.display()))?;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if path
+            .file_name()
+            .map(|name| name == "__MACOSX")
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if has_exe(&path) {
+            return Ok(path);
+        }
+    }
+    Err(format!(
+        "The archive has no .exe inside it (checked {}).",
         extract_dir.display()
     ))
 }
@@ -755,7 +804,11 @@ pub fn download_build(
     } else {
         return Err(format!("Unsupported build archive: {}", asset.name));
     }
-    let wrapper_url = linux_wrapper_url.trim();
+    let wrapper_url = if cfg!(windows) {
+        ""
+    } else {
+        linux_wrapper_url.trim()
+    };
     let (root, needs_wrapper) = match find_build_root(&extract_dir) {
         Ok(root) => (root, false),
         Err(err) => {
@@ -814,20 +867,35 @@ pub fn install_self_binary(staging: &Path, target: &Path) -> Result<(), String> 
     File::open(staging)
         .and_then(|mut file| file.read_exact(&mut magic))
         .map_err(|err| format!("read {}: {err}", staging.display()))?;
+    #[cfg(unix)]
     if &magic != b"\x7fELF" {
         return Err("Downloaded Lucid file is not a Linux executable".to_string());
+    }
+    #[cfg(windows)]
+    if &magic[..2] != b"MZ" {
+        return Err("Downloaded Lucid file is not a Windows executable".to_string());
     }
     let parent = target
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", target.display()))?;
     fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
-    let next = parent.join(".lucid.update");
+    let next = parent.join(if cfg!(windows) {
+        ".lucid.update.exe"
+    } else {
+        ".lucid.update"
+    });
     fs::copy(staging, &next).map_err(|err| format!("{}: {err}", next.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&next, fs::Permissions::from_mode(0o755))
             .map_err(|err| format!("{}: {err}", next.display()))?;
+    }
+    #[cfg(windows)]
+    if target.exists() {
+        let old = target.with_extension("exe.old");
+        let _ = fs::remove_file(&old);
+        fs::rename(target, &old).map_err(|err| format!("move running exe: {err}"))?;
     }
     fs::rename(&next, target).map_err(|err| {
         let _ = fs::remove_file(&next);
@@ -843,10 +911,22 @@ pub fn apply_self(info: &SelfUpdateInfo) -> Result<PathBuf, String> {
     let staging = temp.path.join("lucid.new");
     download_file(&info.asset_url, &staging, "update Lucid", "600")?;
     let exe = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
+    #[cfg(unix)]
     let target = if exe.file_name().and_then(|name| name.to_str()) == Some("lucid") {
         exe
     } else {
         crate::model::home_dir().join(".local/bin/lucid")
+    };
+    #[cfg(windows)]
+    let target = if exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false)
+    {
+        exe
+    } else {
+        crate::model::data_home().join("Lucid").join("lucid.exe")
     };
     install_self_binary(&staging, &target)?;
     Ok(target)

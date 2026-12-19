@@ -8,6 +8,7 @@ use crate::{util, Event};
 use eframe::egui;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,6 +82,7 @@ fn run(
     ctx.request_repaint();
 }
 
+#[cfg(unix)]
 fn runtime_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR") {
         if !path.is_empty() {
@@ -90,6 +92,7 @@ fn runtime_dir() -> PathBuf {
     PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }))
 }
 
+#[cfg(unix)]
 fn find_socket() -> Option<PathBuf> {
     let runtime = runtime_dir();
     let mut candidates = Vec::new();
@@ -111,7 +114,23 @@ fn find_socket() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.exists())
 }
 
-fn send_frame(stream: &mut UnixStream, opcode: u32, payload: &Value) -> Result<(), String> {
+#[cfg(windows)]
+fn find_socket() -> Option<PathBuf> {
+    for index in 0..10 {
+        let pipe = PathBuf::from(format!(r"\\.\pipe\discord-ipc-{index}"));
+        if std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)
+            .is_ok()
+        {
+            return Some(pipe);
+        }
+    }
+    None
+}
+
+fn send_frame<S: Write>(stream: &mut S, opcode: u32, payload: &Value) -> Result<(), String> {
     let body = serde_json::to_vec(payload).map_err(|err| format!("serialize IPC frame: {err}"))?;
     let mut frame = Vec::with_capacity(8 + body.len());
     frame.extend_from_slice(&opcode.to_le_bytes());
@@ -122,7 +141,7 @@ fn send_frame(stream: &mut UnixStream, opcode: u32, payload: &Value) -> Result<(
         .map_err(|err| format!("write IPC frame: {err}"))
 }
 
-fn recv_frame(stream: &mut UnixStream) -> Result<Value, String> {
+fn recv_frame<S: Read>(stream: &mut S) -> Result<Value, String> {
     let mut header = [0u8; 8];
     stream
         .read_exact(&mut header)
@@ -142,17 +161,37 @@ fn recv_frame(stream: &mut UnixStream) -> Result<Value, String> {
     Ok(value)
 }
 
+#[cfg(unix)]
+type IpcStream = UnixStream;
+#[cfg(windows)]
+type IpcStream = std::fs::File;
+
+#[cfg(unix)]
+fn open_ipc(socket: &PathBuf) -> Result<IpcStream, String> {
+    let stream = UnixStream::connect(socket)
+        .map_err(|err| format!("connect {}: {err}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|err| format!("set IPC timeout: {err}"))?;
+    Ok(stream)
+}
+
+#[cfg(windows)]
+fn open_ipc(socket: &PathBuf) -> Result<IpcStream, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(socket)
+        .map_err(|err| format!("connect {}: {err}", socket.display()))
+}
+
 fn connect_and_set(
     socket: &PathBuf,
     client_id: &str,
     details: &str,
     state_text: &str,
-) -> Result<UnixStream, String> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|err| format!("connect {}: {err}", socket.display()))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|err| format!("set IPC timeout: {err}"))?;
+) -> Result<IpcStream, String> {
+    let mut stream = open_ipc(socket)?;
 
     send_frame(
         &mut stream,
