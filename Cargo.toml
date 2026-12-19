@@ -1,6 +1,6 @@
 [package]
 name = "lucid"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Lucid - one launcher for LARP, LARP-AMD, VODKA, Kovak, PengVIn and future builds"
 

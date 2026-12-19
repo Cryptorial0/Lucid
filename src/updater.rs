@@ -146,31 +146,141 @@ fn select_from_releases(releases: &[Release], asset_glob: &str) -> Option<(Strin
     None
 }
 
-fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
-    let temp = util::TempDir::new("api");
-    let output = temp.path.join("releases.json");
-    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
-    let status = Command::new("curl")
-        .args(["-fsSL", "--max-time", "30", "-A", "vi-launcher", "-o"])
-        .arg(&output)
-        .arg(&url)
-        .status()
-        .map_err(|err| format!("curl is required for updates: {err}"))?;
-    if !status.success() {
-        return Err(format!(
-            "GitHub request failed ({}). No network or the API rate limit was hit.",
-            status
+/// Turn a release source into the JSON releases endpoint to query. Accepts an
+/// `owner/repo` GitHub slug, a GitHub URL, or a Gitea/Forgejo URL such as
+/// `https://git.gtahub.st/github/owner--repo`.
+pub fn release_api_url(repo: &str) -> Result<String, String> {
+    let trimmed = repo.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("No release source configured".to_string());
+    }
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"));
+    if let Some(rest) = without_scheme {
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        if host.eq_ignore_ascii_case("github.com") {
+            if parts.len() < 2 {
+                return Err(format!(
+                    "Release source {repo} needs a GitHub owner and repository"
+                ));
+            }
+            return Ok(format!(
+                "https://api.github.com/repos/{}/{}/releases?per_page=20",
+                parts[0], parts[1]
+            ));
+        }
+        if parts.len() < 2 {
+            return Err(format!(
+                "Release source {repo} needs a host URL like https://host/owner/repo"
+            ));
+        }
+        return Ok(format!(
+            "https://{host}/api/v1/repos/{}/{}/releases?limit=20",
+            parts[0], parts[1]
         ));
     }
-    let payload =
-        fs::read_to_string(&output).map_err(|err| format!("read {}: {err}", output.display()))?;
-    let value: Value = serde_json::from_str(&payload)
-        .map_err(|err| format!("GitHub response is not JSON: {err}"))?;
-    if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
-        return Err(format!("GitHub API: {message}"));
+    let parts: Vec<&str> = trimmed.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() == 2 && !parts[0].contains('.') && !parts[0].contains(':') {
+        return Ok(format!(
+            "https://api.github.com/repos/{}/{}/releases?per_page=20",
+            parts[0], parts[1]
+        ));
     }
-    serde_json::from_value(value)
-        .map_err(|err| format!("GitHub response shape is unexpected: {err}"))
+    if parts.len() >= 3 {
+        let host = parts[0];
+        return Ok(format!(
+            "https://{host}/api/v1/repos/{}/{}/releases?limit=20",
+            parts[1], parts[2]
+        ));
+    }
+    Err(format!(
+        "Release source {repo} is not an owner/repo slug or a release host URL"
+    ))
+}
+
+fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
+    let url = release_api_url(repo)?;
+    let temp = util::TempDir::new("api");
+    let output = temp.path.join("releases.json");
+    let result = Command::new("curl")
+        .args(["-sS", "-L", "--max-time", "30", "-A", "lucid", "-o"])
+        .arg(&output)
+        .args(["-w", "%{http_code}"])
+        .arg(&url)
+        .output()
+        .map_err(|err| format!("curl is required for updates: {err}"))?;
+    let code_text = String::from_utf8_lossy(&result.stdout).trim().to_string();
+    let code = code_text
+        .parse::<u16>()
+        .ok()
+        .filter(|code| (100..600).contains(code));
+    if !result.status.success() && code.is_none() {
+        let stderr = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        return Err(format!("Release request failed: {stderr}"));
+    }
+    let payload = fs::read_to_string(&output).unwrap_or_default();
+    let parsed: Option<Value> = serde_json::from_str(&payload).ok();
+    let api_message = parsed
+        .as_ref()
+        .and_then(|value| value.get("message"))
+        .and_then(|value| value.as_str())
+        .map(|message| message.to_string());
+    match code {
+        Some(200) => {}
+        Some(404) => {
+            return Err(format!(
+                "Release source {repo} was not found (HTTP 404). The repository may have been removed or renamed."
+            ));
+        }
+        Some(451) => {
+            return Err(format!(
+                "Release source {repo} is blocked on its host (HTTP 451). It may have been taken down; use a surviving mirror in builds.json."
+            ));
+        }
+        Some(403) | Some(429) => {
+            let detail = api_message
+                .map(|message| format!(": {message}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "Release source {repo} refused the request (HTTP {}). GitHub rate limit or access restriction{detail}.",
+                code.unwrap_or(0)
+            ));
+        }
+        Some(other) if other >= 400 => {
+            let detail = api_message
+                .map(|message| format!(": {message}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "Release source {repo} returned HTTP {other}{detail}."
+            ));
+        }
+        Some(other) => {
+            return Err(format!(
+                "Release source {repo} returned unexpected HTTP {other}."
+            ));
+        }
+        None => {
+            return Err(format!(
+                "Release source {repo} did not return an HTTP response."
+            ));
+        }
+    }
+    let value: Value = serde_json::from_str(&payload)
+        .map_err(|err| format!("Release source {repo} returned non-JSON: {err}"))?;
+    if let Some(message) = value.get("message").and_then(|value| value.as_str()) {
+        return Err(format!("Release API ({repo}): {message}"));
+    }
+    if !value.is_array() {
+        return Err(format!(
+            "Release source {repo} returned an unexpected response shape"
+        ));
+    }
+    serde_json::from_value(value).map_err(|err| {
+        format!("Release source {repo} returned an unexpected response shape: {err}")
+    })
 }
 
 /// Ask GitHub for releases and pick the newest matching asset.

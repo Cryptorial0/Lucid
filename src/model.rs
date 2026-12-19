@@ -162,7 +162,7 @@ impl Build {
         !self.command.trim().is_empty()
     }
 
-    /// True when the registry entry has a GitHub release source for fresh installs.
+    /// True when the registry entry has a release source for fresh installs.
     pub fn download_available(&self) -> bool {
         !self.download.repo.trim().is_empty() && !self.download.asset_glob.trim().is_empty()
     }

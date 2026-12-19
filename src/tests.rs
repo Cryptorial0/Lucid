@@ -139,7 +139,7 @@ fn registry_merges_overlay_and_adds_builds() {
             .unwrap()
             .update
             .repo,
-        "gamingwithhomie/larp"
+        "https://git.larpcity.xyz/larpcity/larp"
     );
 }
 
@@ -717,22 +717,75 @@ fn build_download_refuses_existing_folder() {
 }
 
 #[test]
-fn default_registry_has_fresh_download_for_vodka() {
-    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
-    let vodka = registry
-        .builds
-        .iter()
-        .find(|build| build.id == "vodka")
+fn release_api_url_handles_github_and_gitea() {
+    assert_eq!(
+        updater::release_api_url("skuza-oss/vodka").unwrap(),
+        "https://api.github.com/repos/skuza-oss/vodka/releases?per_page=20"
+    );
+    assert_eq!(
+        updater::release_api_url("https://github.com/Diegodevcpp/Kovak/").unwrap(),
+        "https://api.github.com/repos/Diegodevcpp/Kovak/releases?per_page=20"
+    );
+    assert_eq!(
+        updater::release_api_url("https://git.larpcity.xyz/larpcity/larp").unwrap(),
+        "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/releases?limit=20"
+    );
+    assert_eq!(
+        updater::release_api_url("https://git.gtahub.st/github/iceboerg00--larp-amd/").unwrap(),
+        "https://git.gtahub.st/api/v1/repos/github/iceboerg00--larp-amd/releases?limit=20"
+    );
+    assert_eq!(
+        updater::release_api_url("git.gtahub.st/github/iceboerg00--larp-amd").unwrap(),
+        "https://git.gtahub.st/api/v1/repos/github/iceboerg00--larp-amd/releases?limit=20"
+    );
+    assert!(updater::release_api_url("").is_err());
+    assert!(updater::release_api_url("only-one").is_err());
+    assert!(updater::release_api_url("https://git.gtahub.st/only-one").is_err());
+}
+
+#[test]
+fn gitea_release_payload_selects_matching_asset() {
+    let payload = r#"[
+        {"tag_name": "v1.4-rc.2", "prerelease": true, "assets": [
+            {"name": "larp-v1.4-linux-rc.2-linux-UPDATE.zip", "browser_download_url": "rc", "size": 10}
+        ]},
+        {"tag_name": "v1.3.1", "prerelease": false, "assets": [
+            {"name": "larp-v1.3.1-linux-linux-FULL.zip", "browser_download_url": "full", "size": 20},
+            {"name": "larp-v1.3.1-linux-linux-UPDATE.zip", "browser_download_url": "update", "size": 5}
+        ]}
+    ]"#;
+    let (tag, asset) = updater::select_asset(payload, "larp-*-linux-linux-UPDATE.zip")
+        .unwrap()
         .unwrap();
+    assert_eq!(tag, "v1.3.1");
+    assert_eq!(asset.browser_download_url, "update");
+}
+
+#[test]
+fn default_registry_has_live_release_sources() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let find = |id: &str| registry.builds.iter().find(|build| build.id == id).unwrap();
+    let vodka = find("vodka");
     assert!(vodka.download_available());
     assert_eq!(vodka.download.repo, "skuza-oss/vodka");
     assert_eq!(vodka.download.asset_glob, "vodka-linux-*.tar.gz");
-    let larp = registry
-        .builds
-        .iter()
-        .find(|build| build.id == "larp")
-        .unwrap();
-    assert!(!larp.download_available());
+    assert_eq!(vodka.update.repo, "skuza-oss/vodka");
+    let larp = find("larp");
+    assert!(larp.download_available());
+    assert_eq!(larp.download.repo, "https://git.larpcity.xyz/larpcity/larp");
+    assert_eq!(larp.update.repo, "https://git.larpcity.xyz/larpcity/larp");
+    let larp_amd = find("larp-amd");
+    assert!(!larp_amd.download_available());
+    assert_eq!(
+        larp_amd.update.repo,
+        "https://git.gtahub.st/github/iceboerg00--larp-amd"
+    );
+    let kovak = find("kovak");
+    assert_eq!(kovak.update.repo, "Diegodevcpp/Kovak");
+    assert_eq!(kovak.update.asset_glob, "kovak-win64.zip");
+    assert_eq!(kovak.version.file, "CHANGELOG.md");
+    let pengvin = find("pengvin");
+    assert!(pengvin.update.repo.is_empty());
 }
 
 #[test]

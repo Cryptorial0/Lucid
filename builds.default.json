@@ -25,9 +25,13 @@
         {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "on": "0", "off": "", "default": true},
         {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false}
       ],
+      "download": {
+        "repo": "https://git.larpcity.xyz/larpcity/larp",
+        "asset_glob": "larp-*-linux-linux-FULL.zip"
+      },
       "update": {
-        "repo": "gamingwithhomie/larp",
-        "asset_glob": "*-linux-UPDATE.zip",
+        "repo": "https://git.larpcity.xyz/larpcity/larp",
+        "asset_glob": "larp-*-linux-linux-UPDATE.zip",
         "preserve": ["bin/d3d12.dll", "bin/d3d12core.dll"],
         "clear_cache": []
       },
@@ -58,7 +62,7 @@
         {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
       ],
       "update": {
-        "repo": "iceboerg00/larp-amd",
+        "repo": "https://git.gtahub.st/github/iceboerg00--larp-amd",
         "asset_glob": "larp-amd-*.zip",
         "preserve": ["bin/d3d12.dll", "bin/d3d12core.dll", "options.ini", "bindings.ini", "controls.ini"],
         "clear_cache": ["~/.cache/larp"]
@@ -131,8 +135,13 @@
         {"key": "KOVAK_AMD_GLASS_PREPASS", "label": "AMD glass prepass", "type": "env-check", "on": "", "off": "0", "default": true},
         {"key": "KOVAK_LOOP_SHAPE", "label": "Loop shape (troubleshoot)", "type": "env-check", "on": "1", "off": "", "default": false}
       ],
-      "update": {},
-      "version": {"file": "", "regex": ""}
+      "update": {
+        "repo": "Diegodevcpp/Kovak",
+        "asset_glob": "kovak-win64.zip",
+        "preserve": [],
+        "clear_cache": []
+      },
+      "version": {"file": "CHANGELOG.md", "regex": "\\d+\\.\\d+\\.\\d+"}
     },
     "pengvin": {
       "id": "pengvin",

@@ -130,7 +130,7 @@ binary. Fields per build:
 | `runner_env` / `runners` | optional Proton or Wine selector (VODKA uses `VODKA_RUNNER`) |
 | `version` | `file` plus `regex` used to show the installed version |
 | `download` | fresh-install source: `repo` and `asset_glob` for a missing build |
-| `update` | `repo`, `asset_glob`, `preserve` globs, `clear_cache` folders |
+| `update` | `repo` (GitHub slug or release host URL), `asset_glob`, `preserve` globs, `clear_cache` folders |
 
 Overrides and new builds go in `~/.config/vi-launcher/builds.json`:
 
@@ -187,20 +187,42 @@ verifies it is an ELF executable and renames it atomically over the running
 `lucid`. The new version applies on the next launch. Settings has a Check for
 updates button for a manual check.
 
-`Update Build` asks the build's GitHub repository for the newest release that
+`Update Build` asks the build's release source for the newest release that
 carries an asset matching `asset_glob` (stable releases first, prereleases as
 a fallback), compares it with the installed version and, on confirmation,
 downloads the zip, extracts it, merges it over the build folder and restores
 the files matching `preserve`. `clear_cache` folders are emptied when an update
 is installed. The installed tag is stored in settings, so a second check says
-"already up to date".
+"already up to date". A source that returns 404 or 451 (repository removed or
+blocked) is reported by name, and the local build is left untouched.
+
+`update.repo` and `download.repo` accept either an `owner/repo` GitHub slug or
+a full HTTPS URL on a Gitea/Forgejo host. For a URL, Lucid queries
+`<base>/api/v1/repos/<owner>/<repo>/releases` instead of the GitHub API.
+
+Current sources after the December 2026 GitHub takedowns:
+
+- LARP: the official project moved to `https://git.larpcity.xyz/larpcity/larp`.
+  Both its Linux `FULL` and `UPDATE` assets are wired in.
+- LARP-AMD: the GitHub repository returns HTTP 451. The updater is pointed at
+  the read-only archive `https://git.gtahub.st/github/iceboerg00--larp-amd`
+  (last tag `amd-4.7.4`). Its zip has no `linux/` wrapper, so fresh installs
+  are not offered.
+- VODKA: `skuza-oss/vodka` is still live on GitHub.
+- Kovak: the original `wagnur/Project-Kovak` repository returns 404. The
+  update entry points at `Diegodevcpp/Kovak` (`kovak-win64.zip`), the current
+  public release listing using the same package layout. This is a separate
+  listing; no maintainer handover was verified, so review the release before
+  installing it.
+- PengVIn: installed separately, no update source is configured.
 
 A build entry with `download.repo` and `download.asset_glob` can be fetched
 when its folder is missing. Lucid prompts when you select that build or press
 Play, downloads the newest matching `.zip`, `.tar.gz` or `.tgz`, extracts it
 to a staging folder beside the target, and renames it into place. An existing
-non-empty folder is never overwritten. VODKA ships with a fresh-install source
-(`skuza-oss/vodka`, `vodka-linux-*.tar.gz`).
+non-empty folder is never overwritten. VODKA (`skuza-oss/vodka`,
+`vodka-linux-*.tar.gz`) and LARP (`git.larpcity.xyz/larpcity/larp`,
+`larp-*-linux-linux-FULL.zip`) ship with fresh-install sources.
 
 ## PortWatch
 
