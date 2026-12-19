@@ -4,7 +4,7 @@
 use crate::model::{self, Build, BuildOption, BuildValues};
 use crate::portwatch::{self, InstallPlan};
 use crate::saves::BackupEntry;
-use crate::updater::UpdateInfo;
+use crate::updater::{SelfUpdateInfo, UpdateInfo};
 use crate::util;
 use crate::Core;
 use eframe::egui;
@@ -83,6 +83,7 @@ pub struct BuildMeta {
     pub run_missing: bool,
     pub supports_install: bool,
     pub has_update: bool,
+    pub native: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +122,11 @@ pub enum Action {
     InstallCompiler,
     Update,
     ApplyUpdate(UpdateInfo),
+    CheckSelfUpdate,
+    ApplySelfUpdate(SelfUpdateInfo),
+    DownloadBuild {
+        build_id: String,
+    },
     BackupNow,
     RestorePrompt,
     Restore(PathBuf),
@@ -174,6 +180,10 @@ pub struct UiState {
     pub restore_entries: Vec<BackupEntry>,
     pub restore_confirm: Option<PathBuf>,
     pub pending_update: Option<UpdateInfo>,
+    pub pending_self_update: Option<SelfUpdateInfo>,
+    pub self_updating: bool,
+    pub download_prompt: Option<String>,
+    pub downloading_build: Option<String>,
     pub add_build: Option<AddBuildDraft>,
     pub saves_info: Option<String>,
     pub saves_info_pending: bool,
@@ -214,6 +224,10 @@ impl UiState {
             restore_entries: Vec::new(),
             restore_confirm: None,
             pending_update: None,
+            pending_self_update: None,
+            self_updating: false,
+            download_prompt: None,
+            downloading_build: None,
             add_build: None,
             saves_info: None,
             saves_info_pending: false,
@@ -365,6 +379,8 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
 
     draw_alert(ctx, state);
     draw_update(ctx, state);
+    draw_self_update(ctx, state);
+    draw_download_prompt(ctx, core, state);
     draw_restore(ctx, core, state);
     draw_add_build(ctx, state);
     draw_install(ctx, state);
@@ -418,9 +434,8 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         );
         let values = core.values(&build.id);
         let version = model::build_version(build, &values);
-        let run_missing = !model::build_linux_dir(build, &values)
-            .join("run.sh")
-            .is_file();
+        let run_missing = model::build_missing(build, &values);
+        let downloading = state.downloading_build.as_deref() == Some(build.id.as_str());
 
         let frame = egui::Frame::new()
             .fill(with_alpha(RAISED, sel_t))
@@ -453,14 +468,18 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&build.name).size(13.5).color(TEXT));
-                    let sub = if run_missing {
+                    let sub = if downloading {
+                        "downloading...".to_string()
+                    } else if run_missing {
                         "not installed".to_string()
                     } else if version.is_empty() {
                         "installed".to_string()
                     } else {
                         version
                     };
-                    ui.label(RichText::new(sub).size(11.0).color(if run_missing {
+                    ui.label(RichText::new(sub).size(11.0).color(if downloading {
+                        ACCENT
+                    } else if run_missing {
                         AMBER
                     } else {
                         MUTED
@@ -548,6 +567,9 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         return;
     };
     let meta = state.meta.clone();
+    let run_missing = meta.as_ref().map(|m| m.run_missing).unwrap_or(false);
+    let can_download = build.download_available();
+    let downloading = state.downloading_build.as_deref() == Some(build.id.as_str());
 
     // Hero: title + metadata on the left, primary actions on the right.
     ui.horizontal(|ui| {
@@ -575,6 +597,31 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                     .clicked()
                 {
                     state.actions.push(Action::Stop);
+                }
+            } else if run_missing && can_download {
+                let label = if downloading {
+                    "Downloading..."
+                } else {
+                    "Download"
+                };
+                if ui
+                    .add_enabled(
+                        !downloading,
+                        egui::Button::new(
+                            RichText::new(label)
+                                .size(14.0)
+                                .color(Color32::from_rgb(24, 16, 14)),
+                        )
+                        .fill(ACCENT)
+                        .corner_radius(CornerRadius::same(9))
+                        .min_size(egui::vec2(120.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    state.log_open = true;
+                    state.actions.push(Action::DownloadBuild {
+                        build_id: build.id.clone(),
+                    });
                 }
             } else {
                 if ui
@@ -613,11 +660,14 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     if let Some(m) = &meta {
         if m.run_missing {
             ui.add_space(6.0);
-            ui.label(
-                RichText::new("run.sh is missing. Fix the path or reinstall this build.")
-                    .size(12.0)
-                    .color(AMBER),
-            );
+            let message = if m.native {
+                "The runtime command is missing. Install it or fix the command in builds.json."
+            } else if can_download {
+                "Not installed. Download the newest release here, or set a folder that already has run.sh."
+            } else {
+                "run.sh is missing. Fix the path or reinstall this build."
+            };
+            ui.label(RichText::new(message).size(12.0).color(AMBER));
         }
     }
 
@@ -1280,90 +1330,96 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
     hairline(ui);
     ui.add_space(12.0);
 
-    group_title(ui, "Runner");
-    if let Some(runner_env) = build.runner_env.as_deref() {
-        if !runner_env.trim().is_empty() && !build.runners.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Runner").size(12.0).color(MUTED));
-                let mut runner = if vals.runner.trim().is_empty() {
-                    build.runners[0].clone()
-                } else {
-                    vals.runner.clone()
-                };
-                egui::ComboBox::from_id_salt("runner-select")
-                    .width(140.0)
-                    .selected_text(runner.clone())
-                    .show_ui(ui, |ui| {
-                        for c in &build.runners {
-                            ui.selectable_value(&mut runner, c.clone(), c);
-                        }
-                    });
-                if runner != vals.runner {
-                    vals.runner = runner;
-                }
-                ui.label(
-                    RichText::new(format!("via {runner_env}"))
-                        .size(11.0)
-                        .color(MUTED),
-                );
-            });
-            ui.add_space(6.0);
+    if !build.is_native() {
+        group_title(ui, "Runner");
+        if let Some(runner_env) = build.runner_env.as_deref() {
+            if !runner_env.trim().is_empty() && !build.runners.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Runner").size(12.0).color(MUTED));
+                    let mut runner = if vals.runner.trim().is_empty() {
+                        build.runners[0].clone()
+                    } else {
+                        vals.runner.clone()
+                    };
+                    egui::ComboBox::from_id_salt("runner-select")
+                        .width(140.0)
+                        .selected_text(runner.clone())
+                        .show_ui(ui, |ui| {
+                            for c in &build.runners {
+                                ui.selectable_value(&mut runner, c.clone(), c);
+                            }
+                        });
+                    if runner != vals.runner {
+                        vals.runner = runner;
+                    }
+                    ui.label(
+                        RichText::new(format!("via {runner_env}"))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                });
+                ui.add_space(6.0);
+            }
         }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Proton").size(12.0).color(MUTED));
+            let current_proton = if vals.proton.trim().is_empty() {
+                "(auto-detect)".to_string()
+            } else {
+                vals.proton.clone()
+            };
+            let mut selected = current_proton.clone();
+            egui::ComboBox::from_id_salt("proton-select")
+                .width(430.0)
+                .selected_text(selected.clone())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, String::new(), "(auto-detect)");
+                    for p in &protons {
+                        ui.selectable_value(&mut selected, p.clone(), p);
+                    }
+                    if !vals.proton.trim().is_empty() && !protons.iter().any(|p| p == &vals.proton)
+                    {
+                        let shown = vals.proton.clone();
+                        ui.selectable_value(&mut selected, vals.proton.clone(), shown);
+                    }
+                });
+            if selected != current_proton {
+                vals.proton = selected;
+            }
+            if ui.button("Browse...").clicked() {
+                state.actions.push(Action::BrowseProton);
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Prefix").size(12.0).color(MUTED));
+            let width = (ui.available_width() - 70.0).max(120.0);
+            ui.add_sized(
+                [width, 26.0],
+                TextEdit::singleline(&mut vals.prefix).hint_text(&build.prefix_default),
+            );
+            if ui.button("Folder...").clicked() {
+                state.actions.push(Action::BrowsePrefix);
+            }
+        });
+        ui.add_space(12.0);
+        hairline(ui);
+        ui.add_space(12.0);
     }
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Proton").size(12.0).color(MUTED));
-        let current_proton = if vals.proton.trim().is_empty() {
-            "(auto-detect)".to_string()
-        } else {
-            vals.proton.clone()
-        };
-        let mut selected = current_proton.clone();
-        egui::ComboBox::from_id_salt("proton-select")
-            .width(430.0)
-            .selected_text(selected.clone())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut selected, String::new(), "(auto-detect)");
-                for p in &protons {
-                    ui.selectable_value(&mut selected, p.clone(), p);
-                }
-                if !vals.proton.trim().is_empty() && !protons.iter().any(|p| p == &vals.proton) {
-                    let shown = vals.proton.clone();
-                    ui.selectable_value(&mut selected, vals.proton.clone(), shown);
-                }
-            });
-        if selected != current_proton {
-            vals.proton = selected;
-        }
-        if ui.button("Browse...").clicked() {
-            state.actions.push(Action::BrowseProton);
-        }
-    });
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Prefix").size(12.0).color(MUTED));
-        let width = (ui.available_width() - 70.0).max(120.0);
-        ui.add_sized(
-            [width, 26.0],
-            TextEdit::singleline(&mut vals.prefix).hint_text(&build.prefix_default),
-        );
-        if ui.button("Folder...").clicked() {
-            state.actions.push(Action::BrowsePrefix);
-        }
-    });
-    ui.add_space(12.0);
-    hairline(ui);
-    ui.add_space(12.0);
 
     group_title(ui, "Maintenance");
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!state.running, egui::Button::new("Check setup"))
-            .clicked()
+        let native = build.is_native();
+        if !native
+            && ui
+                .add_enabled(!state.running, egui::Button::new("Check setup"))
+                .clicked()
         {
             state.actions.push(Action::CheckSetup);
         }
         let supports_install = meta.as_ref().map(|m| m.supports_install).unwrap_or(false);
-        if supports_install
+        if !native
+            && supports_install
             && ui
                 .add_enabled(!state.running, egui::Button::new("Install shader compiler"))
                 .clicked()
@@ -1555,6 +1611,38 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     {
         state.actions.push(Action::DrpcToggled(drpc));
     }
+    ui.add_space(14.0);
+    hairline(ui);
+    ui.add_space(14.0);
+
+    group_title(ui, "Lucid");
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Version {}", crate::updater::self_version()))
+                .size(12.0)
+                .color(MUTED),
+        );
+        if ui
+            .add_enabled(
+                !state.self_updating,
+                egui::Button::new(if state.self_updating {
+                    "Updating..."
+                } else {
+                    "Check for updates"
+                }),
+            )
+            .clicked()
+        {
+            state.actions.push(Action::CheckSelfUpdate);
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Lucid checks Cryptorial0/Lucid for a newer release on startup and asks before replacing itself.",
+        )
+        .size(11.5)
+        .color(MUTED),
+    );
     ui.add_space(16.0);
     if ui.button("Save settings").clicked() {
         state.actions.push(Action::Save);
@@ -1581,7 +1669,7 @@ fn draw_option(
     };
     let current = model::option_value(build, vals, option);
     match option.kind.as_str() {
-        "env-check" | "arg-flag" => {
+        "env-check" | "arg-flag" | "cli-check" => {
             let mut checked = model::value_as_bool(&current);
             if ui
                 .checkbox(&mut checked, RichText::new(label).size(13.0).color(TEXT))
@@ -1834,6 +1922,113 @@ fn draw_update(ctx: &egui::Context, state: &mut UiState) {
     } else if later {
         state.pending_update = None;
         state.status = "Update cancelled".to_string();
+    }
+}
+
+fn draw_self_update(ctx: &egui::Context, state: &mut UiState) {
+    let Some(info) = state.pending_self_update.clone() else {
+        return;
+    };
+    let mut install = false;
+    let mut later = false;
+    egui::Window::new("Lucid update available")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.label(format!(
+                "Lucid {} is available (installed {}).",
+                info.tag, info.installed
+            ));
+            ui.add_space(4.0);
+            ui.label(format!(
+                "Release asset: {} ({})",
+                info.asset_name,
+                util::human_size(info.asset_size)
+            ));
+            ui.label("Lucid replaces its own binary atomically. Restart to use the new version.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!state.self_updating, egui::Button::new("Install update"))
+                    .clicked()
+                {
+                    install = true;
+                }
+                if ui.button("Later").clicked() {
+                    later = true;
+                }
+            });
+        });
+    if install {
+        state.pending_self_update = None;
+        state.actions.push(Action::ApplySelfUpdate(info));
+    } else if later {
+        state.pending_self_update = None;
+        state.status = format!("Lucid {} postponed", info.tag);
+    }
+}
+
+fn draw_download_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
+    let Some(build_id) = state.download_prompt.clone() else {
+        return;
+    };
+    if state.downloading_build.as_deref() == Some(build_id.as_str()) {
+        state.download_prompt = None;
+        return;
+    }
+    let Some(build) = core.builds.iter().find(|build| build.id == build_id) else {
+        state.download_prompt = None;
+        return;
+    };
+    if !build.download_available() {
+        state.download_prompt = None;
+        return;
+    }
+    let values = core.values(&build.id);
+    if !model::build_missing(build, &values) {
+        state.download_prompt = None;
+        return;
+    }
+    let target = model::build_path(build, &values);
+    let repo = build.download.repo.clone();
+    let asset_glob = build.download.asset_glob.clone();
+    let name = build.name.clone();
+    let mut download = false;
+    let mut cancel = false;
+    egui::Window::new("Download build")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(420.0);
+            ui.label(format!("{name} is not installed."));
+            ui.add_space(4.0);
+            ui.label(format!(
+                "Download the newest release matching {asset_glob} from {repo} into:"
+            ));
+            ui.monospace(target.display().to_string());
+            ui.add_space(4.0);
+            ui.label("Existing non-empty folders are left untouched.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Download").clicked() {
+                    download = true;
+                }
+                if ui.button("Not now").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if download {
+        state.download_prompt = None;
+        state.log_open = true;
+        state.actions.push(Action::DownloadBuild {
+            build_id: build.id.clone(),
+        });
+    } else if cancel {
+        state.download_prompt = None;
     }
 }
 

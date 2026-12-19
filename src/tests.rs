@@ -118,7 +118,10 @@ fn registry_merges_overlay_and_adds_builds() {
         .iter()
         .map(|build| build.id.as_str())
         .collect();
-    assert_eq!(ids, ["larp", "larp-amd", "vodka", "extra", "kovak"]);
+    assert_eq!(
+        ids,
+        ["larp", "larp-amd", "vodka", "extra", "kovak", "pengvin"]
+    );
     assert_eq!(
         registry
             .builds
@@ -144,15 +147,22 @@ fn registry_merges_overlay_and_adds_builds() {
 fn default_registry_is_valid() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
-    assert_eq!(registry.builds.len(), 4);
+    assert_eq!(registry.builds.len(), 5);
     for build in &registry.builds {
         assert!(!build.path.is_empty());
         assert!(!build.linux_dir.is_empty());
         for option in &build.options {
-            assert!(
-                ["arg-combo", "arg-flag", "env-combo", "env-check", "env-dir", "env-text"]
-                    .contains(&option.kind.as_str())
-            );
+            assert!([
+                "arg-combo",
+                "arg-flag",
+                "env-combo",
+                "env-check",
+                "env-dir",
+                "env-text",
+                "cli-set",
+                "cli-check"
+            ]
+            .contains(&option.kind.as_str()));
             assert!(!option.key.is_empty());
         }
     }
@@ -181,6 +191,69 @@ fn build_command_places_args_after_separator() {
             "8000"
         ]
     );
+}
+
+#[test]
+fn native_command_substitutes_game_and_cli_options() {
+    let build: Build = serde_json::from_value(json!({
+        "id": "pengvin",
+        "name": "PengVIn",
+        "path": "~/.local/share/PengVIn/current",
+        "command": "~/.local/share/PengVIn/current/pengvin run {dry_run} --game {game}",
+        "options": [
+            {"key": "-skipToIIS", "type": "arg-flag", "default": true},
+            {"key": "display.output", "type": "cli-set", "values": ["", "2560x1440"], "default": ""},
+            {"key": "display.fullscreen", "type": "cli-check", "on": "true", "off": ""}
+        ]
+    }))
+    .unwrap();
+    let mut options = BTreeMap::new();
+    options.insert(
+        "display.output".to_string(),
+        Value::String("2560x1440".into()),
+    );
+    let command = model::build_command(
+        &build,
+        &values(options, ""),
+        "/games/GTAVI/game_scarlett_master.exe",
+        "",
+    );
+    let program = model::home_dir()
+        .join(".local/share/PengVIn/current/pengvin")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        command,
+        vec![
+            program.clone(),
+            "run".to_string(),
+            "--game".to_string(),
+            "/games/GTAVI".to_string(),
+            "--set".to_string(),
+            "display.output=2560x1440".to_string(),
+            "--".to_string(),
+            "-skipToIIS".to_string()
+        ]
+    );
+
+    let dry = model::build_dry_command(&build, &BuildValues::default(), "/games/GTAVI/", "");
+    assert_eq!(
+        dry,
+        vec![
+            program,
+            "run".to_string(),
+            "--dry-run".to_string(),
+            "--game".to_string(),
+            "/games/GTAVI/".to_string(),
+            "--".to_string(),
+            "-skipToIIS".to_string()
+        ]
+    );
+
+    let mut fullscreen = BTreeMap::new();
+    fullscreen.insert("display.fullscreen".to_string(), Value::Bool(true));
+    let command = model::build_command(&build, &values(fullscreen, ""), "/games/GTAVI/", "");
+    assert!(command.contains(&"display.fullscreen=true".to_string()));
 }
 
 #[test]
@@ -217,7 +290,8 @@ fn arg_flag_goes_after_title_separator() {
         ]
     );
     let mut off = BuildValues::default();
-    off.options.insert("-skipToIIS".to_string(), Value::Bool(false));
+    off.options
+        .insert("-skipToIIS".to_string(), Value::Bool(false));
     let command = model::build_command(&build, &off, "/games/GTAVI/", "");
     assert_eq!(
         command,
@@ -594,6 +668,74 @@ fn update_comparison() {
 }
 
 #[test]
+fn lucid_self_update_version_compare() {
+    assert!(!updater::self_should_update("1.0.0", "v1.0.0"));
+    assert!(updater::self_should_update("1.0.0", "v1.0.1"));
+    assert!(updater::self_should_update("1.0.0", "v1.1.0"));
+    assert!(updater::self_should_update("1.0.9", "v1.0.10"));
+    assert!(!updater::self_should_update("1.2.0", "v1.1.9"));
+    assert!(updater::self_should_update("", "v1.0.0"));
+    assert!(!updater::self_should_update("1.0.0", ""));
+    assert!(updater::self_should_update("dev", "v1.0.0"));
+}
+
+#[test]
+fn self_update_installs_elf_atomically() {
+    let temp = temp("self-install");
+    let staging = temp.path.join("lucid.new");
+    let target = temp.path.join("bin/lucid");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&staging, b"not elf").unwrap();
+    let err = updater::install_self_binary(&staging, &target).unwrap_err();
+    assert!(err.contains("not a Linux executable"));
+    assert!(!target.exists());
+
+    fs::write(&staging, b"\x7fELFfake-binary").unwrap();
+    updater::install_self_binary(&staging, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"\x7fELFfake-binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(fs::metadata(&target).unwrap().permissions().mode() & 0o111 != 0);
+    }
+    assert!(!temp.path.join("bin/.lucid.update").exists());
+
+    fs::write(&staging, b"\x7fELFnewer-binary").unwrap();
+    updater::install_self_binary(&staging, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"\x7fELFnewer-binary");
+}
+
+#[test]
+fn build_download_refuses_existing_folder() {
+    let temp = temp("download-dest");
+    let dest = temp.path.join("Vodka");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(dest.join("save.ini"), b"keep").unwrap();
+    let err = updater::download_build("owner/repo", "*.tar.gz", &dest).unwrap_err();
+    assert!(err.contains("already exists and is not empty"));
+    assert_eq!(fs::read(dest.join("save.ini")).unwrap(), b"keep");
+}
+
+#[test]
+fn default_registry_has_fresh_download_for_vodka() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let vodka = registry
+        .builds
+        .iter()
+        .find(|build| build.id == "vodka")
+        .unwrap();
+    assert!(vodka.download_available());
+    assert_eq!(vodka.download.repo, "skuza-oss/vodka");
+    assert_eq!(vodka.download.asset_glob, "vodka-linux-*.tar.gz");
+    let larp = registry
+        .builds
+        .iter()
+        .find(|build| build.id == "larp")
+        .unwrap();
+    assert!(!larp.download_available());
+}
+
+#[test]
 fn core_loads_registry_and_shared_saves() {
     let temp = temp("core");
     let legacy = temp.path.join("legacy");
@@ -606,7 +748,7 @@ fn core_loads_registry_and_shared_saves() {
         vec![legacy],
         false,
     );
-    assert_eq!(core.builds.len(), 4);
+    assert_eq!(core.builds.len(), 5);
     assert_eq!(core.settings.current_build, "larp");
     assert!(core
         .saves_dir()
@@ -681,6 +823,7 @@ fn ui_lays_out_without_a_window() {
         run_missing: false,
         supports_install: false,
         has_update: true,
+        native: false,
     });
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -718,7 +861,26 @@ fn ui_lays_out_without_a_window() {
         asset_size: 1234,
         asset_url: "https://example.invalid".to_string(),
     });
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.pending_update = None;
+
+    state.pending_self_update = Some(updater::SelfUpdateInfo {
+        tag: "v1.0.1".to_string(),
+        installed: "1.0.0".to_string(),
+        asset_name: "lucid-linux-x86_64".to_string(),
+        asset_size: 2048,
+        asset_url: "https://example.invalid".to_string(),
+    });
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.pending_self_update = None;
+
+    state.download_prompt = Some("vodka".to_string());
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.download_prompt = None;
+
+    state.downloading_build = Some("vodka".to_string());
     let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.downloading_build = None;
 
     assert_eq!(state.status, "Ready");
 }

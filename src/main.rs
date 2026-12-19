@@ -58,6 +58,18 @@ pub enum Event {
     ModPrepared(Result<portwatch::InstallPlan, String>),
     ModInstalled(Result<portwatch::InstalledMod, String>),
     ModUninstalled(Result<usize, String>),
+    SelfUpdateChecked {
+        manual: bool,
+        result: Result<Option<updater::SelfUpdateInfo>, String>,
+    },
+    SelfUpdateApplied {
+        tag: String,
+        result: Result<PathBuf, String>,
+    },
+    BuildDownloaded {
+        build_id: String,
+        result: Result<String, String>,
+    },
 }
 
 pub enum CheckOutcome {
@@ -243,6 +255,11 @@ impl Core {
         model::build_command(build, &values, &self.settings.game_path, &values.extra_args)
     }
 
+    pub fn dry_command(&self, build: &Build) -> Vec<String> {
+        let values = self.values(&build.id);
+        model::build_dry_command(build, &values, &self.settings.game_path, &values.extra_args)
+    }
+
     pub fn environment(&self, build: &Build) -> BTreeMap<String, String> {
         let values = self.values(&build.id);
         let prefix = if values.prefix.trim().is_empty() {
@@ -410,6 +427,7 @@ impl App {
             .collect();
         app.ui
             .push_log(format!("[launcher] Builds: {}", names.join(", ")));
+        app.check_lucid_update(false);
         app
     }
 
@@ -420,17 +438,23 @@ impl App {
         };
         let values = self.core.values(&build.id);
         let path = model::build_path(&build, &values);
-        let linux = path.join(&build.linux_dir);
-        let run_missing = !linux.join("run.sh").is_file();
-        let supports_install = fs::read_to_string(linux.join("setup.sh"))
-            .map(|text| text.contains("--install-compiler"))
-            .unwrap_or(false);
+        let native = build.is_native();
+        let run_missing = model::build_missing(&build, &values);
+        let supports_install = if native {
+            false
+        } else {
+            let linux = path.join(&build.linux_dir);
+            fs::read_to_string(linux.join("setup.sh"))
+                .map(|text| text.contains("--install-compiler"))
+                .unwrap_or(false)
+        };
         self.ui.meta = Some(BuildMeta {
             version: model::build_version(&build, &values),
             path: path.display().to_string(),
             run_missing,
             supports_install,
             has_update: !build.update.repo.trim().is_empty(),
+            native,
         });
     }
 
@@ -792,6 +816,97 @@ impl App {
                         self.show_alert("Uninstall failed", err);
                     }
                 },
+                Event::SelfUpdateChecked { manual, result } => match result {
+                    Ok(Some(info)) => {
+                        self.ui.push_log(format!(
+                            "[updater] Lucid {} is available (installed {})",
+                            info.tag, info.installed
+                        ));
+                        self.ui.status = format!("Lucid {} is available", info.tag);
+                        self.ui.pending_self_update = Some(info);
+                    }
+                    Ok(None) => {
+                        let version = updater::self_version();
+                        self.ui
+                            .push_log(format!("[updater] Lucid {version} is up to date"));
+                        if manual {
+                            self.ui.status = "Lucid is up to date".to_string();
+                            self.show_alert(
+                                "Up to date",
+                                format!("Lucid {version} is the newest release."),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.ui
+                            .push_log(format!("[updater] Lucid update check failed: {err}"));
+                        if manual {
+                            self.ui.status = "Update check failed".to_string();
+                            self.show_alert("Update check failed", err);
+                        }
+                    }
+                },
+                Event::SelfUpdateApplied { tag, result } => {
+                    self.ui.self_updating = false;
+                    match result {
+                        Ok(path) => {
+                            self.ui.status = format!("Lucid {tag} installed; restart to apply");
+                            self.ui.push_log(format!(
+                                "[updater] Installed Lucid {tag} at {}",
+                                path.display()
+                            ));
+                            self.show_alert(
+                                "Lucid updated",
+                                format!(
+                                    "Lucid {tag} was installed atomically. Restart Lucid to use the new version."
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            self.ui.status = "Lucid update failed".to_string();
+                            self.ui
+                                .push_log(format!("[updater] Lucid update failed: {err}"));
+                            self.show_alert("Lucid update failed", err);
+                        }
+                    }
+                }
+                Event::BuildDownloaded { build_id, result } => {
+                    self.ui.downloading_build = None;
+                    match result {
+                        Ok(tag) => {
+                            if let Some(values) = self.core.settings.builds.get_mut(&build_id) {
+                                values.installed_tag = tag.clone();
+                            }
+                            let _ = self.core.save_settings();
+                            self.refresh_meta();
+                            let name = self
+                                .core
+                                .builds
+                                .iter()
+                                .find(|build| build.id == build_id)
+                                .map(|build| build.name.clone())
+                                .unwrap_or_else(|| build_id.clone());
+                            let target = self
+                                .core
+                                .builds
+                                .iter()
+                                .find(|build| build.id == build_id)
+                                .map(|build| {
+                                    let values = self.core.values(&build.id);
+                                    model::build_path(build, &values).display().to_string()
+                                })
+                                .unwrap_or_default();
+                            self.ui.status = format!("Installed {name} {tag}");
+                            self.ui
+                                .push_log(format!("[download] Installed {name} {tag} in {target}"));
+                        }
+                        Err(err) => {
+                            self.ui.status = "Build download failed".to_string();
+                            self.ui.push_log(format!("[download] {err}"));
+                            self.show_alert("Build download failed", err);
+                        }
+                    }
+                }
             }
         }
     }
@@ -802,6 +917,7 @@ impl App {
                 self.core.settings.current_build = build_id;
                 let _ = self.core.save_settings();
                 self.refresh_meta();
+                self.prompt_download_if_missing();
                 self.ui.saves_info_pending = false;
                 self.request_saves_info();
             }
@@ -813,6 +929,9 @@ impl App {
             Action::InstallCompiler => self.run_setup("--install-compiler"),
             Action::Update => self.check_updates(),
             Action::ApplyUpdate(info) => self.apply_update(info),
+            Action::CheckSelfUpdate => self.check_lucid_update(true),
+            Action::ApplySelfUpdate(info) => self.apply_lucid_update(info),
+            Action::DownloadBuild { build_id } => self.download_build_by_id(&build_id),
             Action::BackupNow => self.backup_now(),
             Action::RestorePrompt => self.restore_prompt(),
             Action::Restore(path) => self.restore_now(path),
@@ -888,16 +1007,26 @@ impl App {
             return;
         }
         let values = self.core.values(&build.id);
-        let run_sh = model::build_linux_dir(&build, &values).join("run.sh");
-        if !run_sh.is_file() {
-            self.show_alert(
-                "Build not found",
+        let program = model::build_program(&build, &values);
+        if !program.is_file() {
+            if build.download_available() {
+                self.ui.download_prompt = Some(build.id);
+                return;
+            }
+            let message = if build.is_native() {
+                format!(
+                    "{} does not exist.\n\nInstall the runtime or fix the command in {}.",
+                    program.display(),
+                    self.core.overlay_path().display()
+                )
+            } else {
                 format!(
                     "{} does not exist.\n\nFix the path in {} or reinstall the build.",
-                    run_sh.display(),
+                    program.display(),
                     self.core.overlay_path().display()
-                ),
-            );
+                )
+            };
+            self.show_alert("Build not found", message);
             return;
         }
         let _ = self.core.save_settings();
@@ -918,10 +1047,11 @@ impl App {
         }
 
         let env = self.core.environment(&build);
-        let mut cmd = self.core.command(&build);
-        if dry {
-            cmd.insert(1, "--dry-run".to_string());
-        }
+        let cmd = if dry {
+            self.core.dry_command(&build)
+        } else {
+            self.core.command(&build)
+        };
         self.ui.push_log(format!("$ {}", util::shell_join(&cmd)));
         self.ui.status = if dry {
             "Dry run...".to_string()
@@ -958,6 +1088,13 @@ impl App {
         let Some(build) = self.core.active_build().cloned() else {
             return;
         };
+        if build.is_native() {
+            self.show_alert(
+                "No setup script",
+                format!("{} is a native build and has no setup.sh.", build.name),
+            );
+            return;
+        }
         let values = self.core.values(&build.id);
         let setup = model::build_linux_dir(&build, &values).join("setup.sh");
         if !setup.is_file() {
@@ -1161,6 +1298,119 @@ impl App {
         std::thread::spawn(move || {
             let result = saves::restore(&path, &saves_dir, &backups_dir, &build_id);
             let _ = tx.send(Event::RestoreDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn prompt_download_if_missing(&mut self) {
+        let Some(build) = self.core.active_build().cloned() else {
+            return;
+        };
+        if !build.download_available() {
+            return;
+        }
+        let values = self.core.values(&build.id);
+        if model::build_missing(&build, &values) {
+            self.ui.download_prompt = Some(build.id);
+        }
+    }
+
+    fn download_build_by_id(&mut self, build_id: &str) {
+        if self.ui.running {
+            self.show_alert("Busy", "Stop the game before downloading a build.");
+            return;
+        }
+        if self.ui.downloading_build.is_some() {
+            self.show_alert("Busy", "A build download is already in progress.");
+            return;
+        }
+        let Some(build) = self
+            .core
+            .builds
+            .iter()
+            .find(|build| build.id == build_id)
+            .cloned()
+        else {
+            self.show_alert(
+                "Build missing",
+                format!("No registry entry for {build_id}."),
+            );
+            return;
+        };
+        if !build.download_available() {
+            self.show_alert(
+                "No download source",
+                format!("{} has no fresh-install source configured.", build.name),
+            );
+            return;
+        }
+        let values = self.core.values(&build.id);
+        let target = model::build_path(&build, &values);
+        let repo = build.download.repo.trim().to_string();
+        let asset_glob = build.download.asset_glob.trim().to_string();
+        let name = build.name.clone();
+        self.ui.download_prompt = None;
+        self.ui.downloading_build = Some(build.id.clone());
+        self.ui.status = format!("Downloading {name}...");
+        self.ui.push_log(format!(
+            "[download] {} from {} ({}) into {}",
+            name,
+            repo,
+            asset_glob,
+            target.display()
+        ));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let build_id = build.id.clone();
+        std::thread::spawn(move || {
+            let result = updater::download_build(&repo, &asset_glob, &target);
+            let _ = tx.send(Event::BuildDownloaded { build_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn check_lucid_update(&mut self, manual: bool) {
+        if self.ui.self_updating {
+            if manual {
+                self.show_alert("Busy", "A Lucid update is already downloading.");
+            }
+            return;
+        }
+        if !manual && self.ui.pending_self_update.is_some() {
+            return;
+        }
+        if manual {
+            self.ui.status = "Checking GitHub for Lucid updates...".to_string();
+            self.ui
+                .push_log("[updater] Checking GitHub for Lucid updates");
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = updater::check_self();
+            let _ = tx.send(Event::SelfUpdateChecked { manual, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_lucid_update(&mut self, info: updater::SelfUpdateInfo) {
+        if self.ui.self_updating {
+            self.show_alert("Busy", "A Lucid update is already downloading.");
+            return;
+        }
+        self.ui.self_updating = true;
+        self.ui.status = format!("Downloading Lucid {}...", info.tag);
+        self.ui.push_log(format!(
+            "[updater] Downloading Lucid {} ({})",
+            info.tag,
+            util::human_size(info.asset_size)
+        ));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let tag = info.tag.clone();
+        std::thread::spawn(move || {
+            let result = updater::apply_self(&info);
+            let _ = tx.send(Event::SelfUpdateApplied { tag, result });
             ctx.request_repaint();
         });
     }
@@ -1739,12 +1989,7 @@ fn print_env(requested: Option<String>) {
     println!("name: {}", build.name);
     println!("version: {}", model::build_version(build, &values));
     println!("path: {}", model::build_path(build, &values).display());
-    println!(
-        "run: {}",
-        model::build_linux_dir(build, &values)
-            .join("run.sh")
-            .display()
-    );
+    println!("run: {}", model::build_program(build, &values).display());
     println!("cmd: {}", util::shell_join(&core.command(build)));
     println!("env:");
     for (key, value) in core.environment(build) {

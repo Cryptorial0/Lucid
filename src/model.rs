@@ -103,6 +103,11 @@ pub struct Build {
     pub path: String,
     pub linux_dir: String,
     pub exe_hint: String,
+    /// Native command template used instead of `<path>/<linux_dir>/run.sh`.
+    /// Empty for wrapper builds. `{game}` expands to the game folder,
+    /// `{game_exe}` to the selected game path and `{dry_run}` to `--dry-run`
+    /// only on dry runs.
+    pub command: String,
     pub env_prefix: String,
     pub prefix_default: String,
     /// Build id in the PortWatch VI community data, for mods and Lab stats.
@@ -111,6 +116,7 @@ pub struct Build {
     pub options: Vec<BuildOption>,
     pub runner_env: Option<String>,
     pub runners: Vec<String>,
+    pub download: DownloadSpec,
     pub update: UpdateSpec,
     pub version: VersionSpec,
 }
@@ -124,6 +130,7 @@ impl Default for Build {
             path: String::new(),
             linux_dir: "linux".to_string(),
             exe_hint: String::new(),
+            command: String::new(),
             env_prefix: "LARP".to_string(),
             prefix_default: String::new(),
             portwatch: String::new(),
@@ -131,6 +138,7 @@ impl Default for Build {
             options: Vec::new(),
             runner_env: None,
             runners: Vec::new(),
+            download: DownloadSpec::default(),
             update: UpdateSpec::default(),
             version: VersionSpec::default(),
         }
@@ -147,6 +155,16 @@ impl Build {
         } else {
             prefix
         }
+    }
+
+    /// Native builds carry their own command template instead of `run.sh`.
+    pub fn is_native(&self) -> bool {
+        !self.command.trim().is_empty()
+    }
+
+    /// True when the registry entry has a GitHub release source for fresh installs.
+    pub fn download_available(&self) -> bool {
+        !self.download.repo.trim().is_empty() && !self.download.asset_glob.trim().is_empty()
     }
 }
 
@@ -195,6 +213,14 @@ pub struct UpdateSpec {
     pub asset_glob: String,
     pub preserve: Vec<String>,
     pub clear_cache: Vec<String>,
+}
+
+/// Fresh-install source for a build that is not on disk yet.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownloadSpec {
+    pub repo: String,
+    pub asset_glob: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -357,6 +383,37 @@ pub fn build_path(build: &Build, values: &BuildValues) -> PathBuf {
 
 pub fn build_linux_dir(build: &Build, values: &BuildValues) -> PathBuf {
     build_path(build, values).join(&build.linux_dir)
+}
+
+/// The folder holding the title files, whether the selected game path is the
+/// exe or its folder.
+pub fn game_folder(game_path: &str) -> PathBuf {
+    let path = expand(game_path);
+    let is_exe = path.is_file()
+        || path
+            .extension()
+            .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+    if is_exe {
+        path.parent().map(Path::to_path_buf).unwrap_or(path)
+    } else {
+        path
+    }
+}
+
+/// The program a launch starts: run.sh for wrapper builds, the first token of
+/// the native command template for native builds.
+pub fn build_program(build: &Build, values: &BuildValues) -> PathBuf {
+    if build.is_native() {
+        if let Some(first) = split_args(&build.command).first() {
+            return expand(first);
+        }
+    }
+    build_linux_dir(build, values).join("run.sh")
+}
+
+pub fn build_missing(build: &Build, values: &BuildValues) -> bool {
+    !build_program(build, values).is_file()
 }
 
 pub fn build_version(build: &Build, values: &BuildValues) -> String {
@@ -559,22 +616,116 @@ pub fn build_command(
     game_path: &str,
     extra_args: &str,
 ) -> Vec<String> {
-    let run_sh = build_linux_dir(build, values).join("run.sh");
-    let mut cmd = vec![
-        run_sh.to_string_lossy().into_owned(),
-        game_path.to_string(),
-        "--".to_string(),
-    ];
-    for option in &build.options {
-        if option.kind != "arg-combo" {
-            continue;
+    build_command_mode(build, values, game_path, extra_args, false)
+}
+
+/// Command used by the Dry run action. Wrapper builds receive `--dry-run`
+/// after run.sh; native builds substitute `{dry_run}` in their template.
+pub fn build_dry_command(
+    build: &Build,
+    values: &BuildValues,
+    game_path: &str,
+    extra_args: &str,
+) -> Vec<String> {
+    build_command_mode(build, values, game_path, extra_args, true)
+}
+
+fn native_command(build: &Build, game_path: &str, dry: bool) -> Vec<String> {
+    let game_exe = expand(game_path).to_string_lossy().into_owned();
+    let game_dir = game_folder(game_path).to_string_lossy().into_owned();
+    let mut had_dry = false;
+    let mut cmd = Vec::new();
+    for (index, token) in split_args(&build.command).into_iter().enumerate() {
+        let mut token = token;
+        if token.contains("{dry_run}") {
+            had_dry = true;
+            if !dry {
+                continue;
+            }
+            token = token.replace("{dry_run}", "--dry-run");
         }
-        let value = value_as_string(&option_value(build, values, option))
+        let replaced = token
+            .replace("{game_exe}", &game_exe)
+            .replace("{game_dir}", &game_dir)
+            .replace("{game}", &game_dir);
+        if index == 0 {
+            cmd.push(expand(&replaced).to_string_lossy().into_owned());
+        } else {
+            cmd.push(replaced);
+        }
+    }
+    if dry && !had_dry {
+        cmd.insert(1.min(cmd.len()), "--dry-run".to_string());
+    }
+    cmd
+}
+
+fn build_command_mode(
+    build: &Build,
+    values: &BuildValues,
+    game_path: &str,
+    extra_args: &str,
+    dry: bool,
+) -> Vec<String> {
+    let native = build.is_native();
+    let mut cmd = if native {
+        native_command(build, game_path, dry)
+    } else {
+        let mut command = vec![
+            build_linux_dir(build, values)
+                .join("run.sh")
+                .to_string_lossy()
+                .into_owned(),
+            game_path.to_string(),
+            "--".to_string(),
+        ];
+        if dry {
+            command.insert(1, "--dry-run".to_string());
+        }
+        command
+    };
+
+    if native {
+        for option in &build.options {
+            if option.kind != "cli-set" {
+                continue;
+            }
+            let value = value_as_string(&option_value(build, values, option))
+                .trim()
+                .to_string();
+            if !value.is_empty() {
+                cmd.push("--set".to_string());
+                cmd.push(format!("{}={}", option.key, value));
+            }
+        }
+        for option in &build.options {
+            if option.kind != "cli-check" {
+                continue;
+            }
+            let chosen = if value_as_bool(&option_value(build, values, option)) {
+                &option.on
+            } else {
+                &option.off
+            }
             .trim()
             .to_string();
-        if !value.is_empty() {
-            cmd.push(option.key.clone());
-            cmd.push(value);
+            if !chosen.is_empty() {
+                cmd.push("--set".to_string());
+                cmd.push(format!("{}={}", option.key, chosen));
+            }
+        }
+    } else {
+        for option in &build.options {
+            if option.kind != "arg-combo" {
+                continue;
+            }
+            let value = value_as_string(&option_value(build, values, option))
+                .trim()
+                .to_string();
+            if !value.is_empty() {
+                cmd.push(option.key.clone());
+                cmd.push(value);
+            }
         }
     }
     cmd.extend(split_args(extra_args));
@@ -592,7 +743,8 @@ pub fn build_command(
         }
     }
     if !title_args.is_empty() {
-        if !cmd[3..].iter().any(|arg| arg == "--") {
+        let after_base = if native { 1 } else { 3 };
+        if !cmd[after_base..].iter().any(|arg| arg == "--") {
             cmd.push("--".to_string());
         }
         cmd.extend(title_args);

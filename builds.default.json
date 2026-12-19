@@ -95,6 +95,10 @@
         {"key": "LARP_AMD_GLASS_PREPASS", "label": "AMD glass prepass", "type": "env-check", "on": "", "off": "0", "default": true},
         {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
       ],
+      "download": {
+        "repo": "skuza-oss/vodka",
+        "asset_glob": "vodka-linux-*.tar.gz"
+      },
       "update": {
         "repo": "skuza-oss/vodka",
         "asset_glob": "vodka-win64.zip",
@@ -126,6 +130,28 @@
         {"key": "KOVAK_ULTRAWIDE", "label": "Ultrawide", "type": "env-check", "on": "1", "off": "", "default": false},
         {"key": "KOVAK_AMD_GLASS_PREPASS", "label": "AMD glass prepass", "type": "env-check", "on": "", "off": "0", "default": true},
         {"key": "KOVAK_LOOP_SHAPE", "label": "Loop shape (troubleshoot)", "type": "env-check", "on": "1", "off": "", "default": false}
+      ],
+      "update": {},
+      "version": {"file": "", "regex": ""}
+    },
+    "pengvin": {
+      "id": "pengvin",
+      "name": "PengVIn",
+      "order": 50,
+      "path": "~/.local/share/PengVIn/current",
+      "linux_dir": "linux",
+      "exe_hint": "",
+      "portwatch": "",
+      "prefix_default": "",
+      "command": "~/.local/share/PengVIn/current/pengvin run {dry_run} --game {game}",
+      "env": {},
+      "options": [
+        {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},
+        {"key": "display.output", "label": "Resolution", "type": "cli-set", "values": ["", "monitor", "3840x2400", "3840x2160", "3440x1440", "2560x1600", "2560x1440", "1920x1200", "1920x1080", "1680x1050", "1664x936", "1280x800", "1280x720"], "default": ""},
+        {"key": "display.fullscreen", "label": "Fullscreen", "type": "cli-set", "values": ["", "true", "false"], "value_labels": {"true": "on", "false": "off"}, "default": ""},
+        {"key": "display.upscaler", "label": "Upscaler", "type": "cli-set", "values": ["", "title", "fsr4", "fsr3", "off"], "default": ""},
+        {"key": "display.upscaler_quality", "label": "Upscaler mode", "type": "cli-set", "values": ["", "native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"], "value_labels": {"ultra_quality": "ultra quality", "ultra_performance": "ultra performance"}, "default": ""},
+        {"key": "run.precompile", "label": "Shader precompile", "type": "cli-set", "values": ["", "all", "first", "off"], "default": ""}
       ],
       "update": {},
       "version": {"file": "", "regex": ""}

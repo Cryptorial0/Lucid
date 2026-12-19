@@ -1,8 +1,8 @@
 # Lucid
 
 One Rust + egui launcher for every Linux build of the Xbox Series compatibility
-layer in use here: LARP, LARP-AMD, VODKA, Kovak and any fork added later.
-Settings, options, update sources and preserved files live in the build
+layer in use here: LARP, LARP-AMD, VODKA, Kovak, PengVIn and any fork added
+later. Settings, options, update sources and preserved files live in the build
 registry, so a new build is a JSON entry, not a code change.
 
 Save files live in one directory shared by every build, with a timestamped
@@ -25,7 +25,7 @@ leaked exe status and takedown notices.
     ui.rs                     egui window, splash, dialogs
   builds.default.json         build registry (embedded via include_str!)
   splash.png, launcher-bg.jpg, icon.png, icon.svg
-  install.sh                  cargo build, binary and menu entry install
+  install.sh                  cargo build or release download and menu entry install
 
 ~/.config/vi-launcher/
   settings.json               game path, saves path, per-build settings and options
@@ -46,17 +46,29 @@ only its own small state.
 
 ## Install
 
+On another machine, install only the launcher with curl:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Cryptorial0/Lucid/main/install.sh | bash
+```
+
+That downloads the newest `lucid-linux-x86_64` release asset from
+`Cryptorial0/Lucid` into `~/.local/bin/lucid`, installs the icon and
+`~/.local/share/applications/lucid.desktop`, and seeds settings. It does not
+download any game layer. Entries in the registry that carry a `download`
+source appear as not installed until you open them and confirm the Download
+prompt; runtimes installed separately (PengVIn) show a missing-command note.
+
+From a checkout, the same script builds with cargo instead:
+
 ```bash
 cd ~/Documents/GitHub/VI-Launcher
 ./install.sh
 ```
 
-That builds the release binary, installs it to `~/.local/bin/lucid`,
-seeds `~/.config/vi-launcher/settings.json` from `~/.config/larp/linux.env`
-when it exists, installs the icon and writes
-`~/.local/share/applications/lucid.desktop`. It also removes the old
+Either path installs the icon and menu entry. It also removes the old
 `larp.desktop`, `larp-amd.desktop` and `vodka.desktop` entries that pointed at
-the per-build launchers.
+the per-build launchers. Existing settings are kept.
 
 Run the tests with:
 
@@ -84,28 +96,40 @@ For the selected build the launcher:
 4. runs `linux/run.sh <game> -- <args>` and streams stdout and stderr;
 5. closes the splash when the first present appears, or on exit.
 
+A native entry replaces `run.sh` with its own `command` template. PengVIn is
+installed separately under `~/.local/share/PengVIn` and launched with
+`~/.local/share/PengVIn/current/pengvin run --game <game folder>`. In a native
+template `{game}` expands to the game folder, `{game_exe}` to the selected path
+and `{dry_run}` to `--dry-run` only for Dry run; without `{dry_run}` the flag
+goes after the first argument. Runner, Proton and Prefix fields are hidden for
+native entries.
+
 Anything build-specific (Proton runner selection, CLI flags, env options) is
 described by the registry entry. Options with type `arg-combo` become CLI
 arguments after `--`; `arg-flag` switches add their key as a title argument
 after a second `--` (for example `-skipToIIS` for the Skip intro option), so
 the layer parses its own flags first. `env-combo`, `env-check`, `env-dir` and
-`env-text` become environment variables.
+`env-text` become environment variables. For native builds, `cli-set` options
+add `--set <key>=<value>` when a value is chosen and `cli-check` does the same
+with its `on`/`off` values.
 
 ## The registry
 
-`builds.default.json` ships with the three builds and is embedded in the
+`builds.default.json` ships with the five builds and is embedded in the
 binary. Fields per build:
 
 | field | meaning |
 | --- | --- |
 | `path` | build folder, `~` allowed |
 | `linux_dir` | folder holding `run.sh` and `setup.sh`, usually `linux` |
+| `command` | native command template replacing `run.sh`; empty for wrapper builds |
 | `prefix_default` | default `WINEPREFIX` for this build |
 | `portwatch` | PortWatch VI build id (`cnf`, `larp-amd`, `vodka`, empty for none) |
 | `env` | fixed environment for this build (for example an AMD GPU hint) |
-| `options` | GUI schema: `arg-combo`, `arg-flag`, `env-combo`, `env-check`, `env-dir`, `env-text` |
+| `options` | GUI schema: `arg-combo`, `arg-flag`, `env-combo`, `env-check`, `env-dir`, `env-text`, `cli-set`, `cli-check` |
 | `runner_env` / `runners` | optional Proton or Wine selector (VODKA uses `VODKA_RUNNER`) |
 | `version` | `file` plus `regex` used to show the installed version |
+| `download` | fresh-install source: `repo` and `asset_glob` for a missing build |
 | `update` | `repo`, `asset_glob`, `preserve` globs, `clear_cache` folders |
 
 Overrides and new builds go in `~/.config/vi-launcher/builds.json`:
@@ -157,6 +181,12 @@ a checkout because of `.larp-root`.
 
 ## Updates
 
+Lucid checks `Cryptorial0/Lucid` releases on startup. When a newer release
+exists it shows a prompt; Install update downloads the `lucid-linux-*` binary,
+verifies it is an ELF executable and renames it atomically over the running
+`lucid`. The new version applies on the next launch. Settings has a Check for
+updates button for a manual check.
+
 `Update Build` asks the build's GitHub repository for the newest release that
 carries an asset matching `asset_glob` (stable releases first, prereleases as
 a fallback), compares it with the installed version and, on confirmation,
@@ -164,6 +194,13 @@ downloads the zip, extracts it, merges it over the build folder and restores
 the files matching `preserve`. `clear_cache` folders are emptied when an update
 is installed. The installed tag is stored in settings, so a second check says
 "already up to date".
+
+A build entry with `download.repo` and `download.asset_glob` can be fetched
+when its folder is missing. Lucid prompts when you select that build or press
+Play, downloads the newest matching `.zip`, `.tar.gz` or `.tgz`, extracts it
+to a staging folder beside the target, and renames it into place. An existing
+non-empty folder is never overwritten. VODKA ships with a fresh-install source
+(`skuza-oss/vodka`, `vodka-linux-*.tar.gz`).
 
 ## PortWatch
 
