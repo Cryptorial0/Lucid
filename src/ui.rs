@@ -2423,6 +2423,17 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
                 {
                     state.actions.push(Action::CheckSetup);
                 }
+                if native
+                    && !build.setup_command.trim().is_empty()
+                    && ui
+                        .add_enabled(
+                            !any_busy && !run_missing,
+                            egui::Button::new("Setup runtime"),
+                        )
+                        .clicked()
+                {
+                    state.actions.push(Action::CheckSetup);
+                }
                 let supports_install = meta.as_ref().map(|m| m.supports_install).unwrap_or(false);
                 if !native
                     && supports_install

@@ -1203,10 +1203,30 @@ impl App {
             return;
         };
         if build.is_native() {
-            self.show_alert(
-                "No setup script",
-                format!("{} is a native build and has no setup.sh.", build.name),
-            );
+            let setup_cmd = build.setup_command.trim().to_string();
+            if setup_cmd.is_empty() {
+                self.show_alert(
+                    "No setup script",
+                    format!("{} is a native build and has no setup.sh.", build.name),
+                );
+                return;
+            }
+            self.ui.push_log(format!("$ {setup_cmd}"));
+            self.ui.status = format!("Setting up {}...", build.name);
+            self.ui.running = true;
+            if let Err(err) = spawn_process(
+                vec!["sh".to_string(), "-c".to_string(), setup_cmd],
+                BTreeMap::new(),
+                Some(model::home_dir()),
+                false,
+                self.tx.clone(),
+                self.ctx.clone(),
+                self.ui.pid.clone(),
+                Event::RunFinished,
+            ) {
+                self.ui.running = false;
+                self.show_alert("Setup failed", err);
+            }
             return;
         }
         let values = self.core.values(&build.id);

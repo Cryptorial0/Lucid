@@ -127,6 +127,9 @@ pub struct Build {
     /// supervised with live logs; `install_url`/`install_hint` are shown as a
     /// fallback before and after.
     pub installer: String,
+    /// Optional shell command Lucid runs to set up native build dependencies
+    /// (e.g. `pengvin setup` for patched RADV and upscalers).
+    pub setup_command: String,
     /// Optional local path override for the build icon.
     pub icon: String,
     pub version: VersionSpec,
@@ -154,6 +157,7 @@ impl Default for Build {
             install_url: String::new(),
             install_hint: String::new(),
             installer: String::new(),
+            setup_command: String::new(),
             icon: String::new(),
             version: VersionSpec::default(),
         }
