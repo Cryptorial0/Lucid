@@ -1581,7 +1581,7 @@ fn draw_option(
     };
     let current = model::option_value(build, vals, option);
     match option.kind.as_str() {
-        "env-check" => {
+        "env-check" | "arg-flag" => {
             let mut checked = model::value_as_bool(&current);
             if ui
                 .checkbox(&mut checked, RichText::new(label).size(13.0).color(TEXT))

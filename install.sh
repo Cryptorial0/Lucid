@@ -113,7 +113,7 @@ cat > "$desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Lucid
-Comment=One launcher for LARP, LARP-AMD, VODKA, Kovak and future builds
+Comment=Game launcher and mod manager
 Exec=$bin_dir/lucid
 Path=$project_dir
 Icon=lucid

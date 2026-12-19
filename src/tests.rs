@@ -150,7 +150,7 @@ fn default_registry_is_valid() {
         assert!(!build.linux_dir.is_empty());
         for option in &build.options {
             assert!(
-                ["arg-combo", "env-combo", "env-check", "env-dir", "env-text"]
+                ["arg-combo", "arg-flag", "env-combo", "env-check", "env-dir", "env-text"]
                     .contains(&option.kind.as_str())
             );
             assert!(!option.key.is_empty());
@@ -179,6 +179,54 @@ fn build_command_places_args_after_separator() {
             "series-x",
             "--stream-budget",
             "8000"
+        ]
+    );
+}
+
+#[test]
+fn arg_flag_goes_after_title_separator() {
+    let build: Build = serde_json::from_value(json!({
+        "id": "test",
+        "name": "TEST",
+        "path": "/tmp/does-not-matter",
+        "linux_dir": "linux",
+        "options": [
+            {"key": "--console", "type": "arg-combo", "values": ["series-x"], "default": "series-x"},
+            {"key": "-skipToIIS", "type": "arg-flag", "default": true}
+        ]
+    }))
+    .unwrap();
+    let command = model::build_command(
+        &build,
+        &BuildValues::default(),
+        "/games/GTAVI/",
+        "--stream-budget 8000",
+    );
+    assert_eq!(
+        command,
+        vec![
+            "/tmp/does-not-matter/linux/run.sh",
+            "/games/GTAVI/",
+            "--",
+            "--console",
+            "series-x",
+            "--stream-budget",
+            "8000",
+            "--",
+            "-skipToIIS"
+        ]
+    );
+    let mut off = BuildValues::default();
+    off.options.insert("-skipToIIS".to_string(), Value::Bool(false));
+    let command = model::build_command(&build, &off, "/games/GTAVI/", "");
+    assert_eq!(
+        command,
+        vec![
+            "/tmp/does-not-matter/linux/run.sh",
+            "/games/GTAVI/",
+            "--",
+            "--console",
+            "series-x"
         ]
     );
 }

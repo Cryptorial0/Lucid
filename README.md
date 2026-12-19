@@ -86,8 +86,10 @@ For the selected build the launcher:
 
 Anything build-specific (Proton runner selection, CLI flags, env options) is
 described by the registry entry. Options with type `arg-combo` become CLI
-arguments after `--`; `env-combo`, `env-check`, `env-dir`, `env-text` become
-environment variables.
+arguments after `--`; `arg-flag` switches add their key as a title argument
+after a second `--` (for example `-skipToIIS` for the Skip intro option), so
+the layer parses its own flags first. `env-combo`, `env-check`, `env-dir` and
+`env-text` become environment variables.
 
 ## The registry
 
@@ -101,7 +103,7 @@ binary. Fields per build:
 | `prefix_default` | default `WINEPREFIX` for this build |
 | `portwatch` | PortWatch VI build id (`cnf`, `larp-amd`, `vodka`, empty for none) |
 | `env` | fixed environment for this build (for example an AMD GPU hint) |
-| `options` | GUI schema: `arg-combo`, `env-combo`, `env-check`, `env-dir`, `env-text` |
+| `options` | GUI schema: `arg-combo`, `arg-flag`, `env-combo`, `env-check`, `env-dir`, `env-text` |
 | `runner_env` / `runners` | optional Proton or Wine selector (VODKA uses `VODKA_RUNNER`) |
 | `version` | `file` plus `regex` used to show the installed version |
 | `update` | `repo`, `asset_glob`, `preserve` globs, `clear_cache` folders |

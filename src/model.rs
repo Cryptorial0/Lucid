@@ -578,6 +578,25 @@ pub fn build_command(
         }
     }
     cmd.extend(split_args(extra_args));
+
+    // Title arguments such as -skipToIIS belong after a second `--` so the
+    // wrapper and the layer parse their own flags first. If extra_args already
+    // carries that separator, append the flags to its title arguments instead.
+    let mut title_args = Vec::new();
+    for option in &build.options {
+        if option.kind != "arg-flag" {
+            continue;
+        }
+        if value_as_bool(&option_value(build, values, option)) {
+            title_args.extend(split_args(&option.key));
+        }
+    }
+    if !title_args.is_empty() {
+        if !cmd[3..].iter().any(|arg| arg == "--") {
+            cmd.push("--".to_string());
+        }
+        cmd.extend(title_args);
+    }
     cmd
 }
 

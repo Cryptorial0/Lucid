@@ -15,6 +15,7 @@
       },
       "options": [
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-x"},
+        {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},
         {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["60", "40", "30", "120", "0"], "default": "60"},
         {"key": "LARP_LINUX_GPU", "label": "GPU", "type": "env-combo", "values": ["auto", "amd", "nvidia"], "default": "auto"},
         {"key": "LARP_UPSCALER", "label": "Upscaler", "type": "env-combo", "values": ["", "auto", "dlss", "fsr", "xess"], "default": ""},
@@ -47,6 +48,7 @@
       },
       "options": [
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-x"},
+        {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},
         {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["60", "40", "30", "120", "0"], "default": "60"},
         {"key": "LARP_UPSCALER", "label": "Upscaler", "type": "env-combo", "values": ["", "fsr", "xess"], "default": "fsr"},
         {"key": "LARP_UPSCALER_SCALE", "label": "Upscaler mode", "type": "env-combo", "values": ["", "quality", "balanced", "performance"], "default": ""},
@@ -77,6 +79,7 @@
       "env": {},
       "options": [
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-x"},
+        {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},
         {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["120", "60", "40", "30", "20"], "default": "60"},
         {"key": "LARP_RESOLUTION", "label": "Resolution", "type": "env-combo", "values": ["", "3840x2400", "3840x2160", "3440x1440", "2560x1600", "2560x1440", "1920x1200", "1920x1080", "1680x1050", "1664x936", "1280x800", "1280x720"], "default": ""},
         {"key": "LARP_DISPLAY_MODE", "label": "Borderless fullscreen", "type": "env-check", "on": "borderless", "off": "windowed", "default": true},
@@ -115,6 +118,7 @@
       "env": {},
       "options": [
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-s"},
+        {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},
         {"key": "KOVAK_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["60", "40", "30", "120", "0"], "default": "60"},
         {"key": "KOVAK_RESOLUTION", "label": "Resolution", "type": "env-combo", "values": ["", "3840x2160", "2560x1440", "1920x1080", "1664x936", "1280x720"], "default": ""},
         {"key": "KOVAK_RT", "label": "Ray tracing", "type": "env-combo", "values": ["", "hardware", "off"], "default": ""},
