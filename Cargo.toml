@@ -1,8 +1,8 @@
 [package]
 name = "lucid"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
-description = "Lucid - one launcher for LARP, LARP-AMD, VODKA, Kovak, PengVIn and future builds"
+description = "Lucid - one launcher for LARP, LARP-AMD, LarpMoreBetter, VODKA, VODKA-RDNA, Kovak, PengVIn and future builds"
 
 [dependencies]
 eframe = { version = "0.33.3", default-features = false, features = [

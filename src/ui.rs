@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 pub const SPLASH_BYTES: &[u8] = include_bytes!("../splash.png");
 pub const APP_ICON_BYTES: &[u8] = include_bytes!("../icon.png");
 const ICON_VODKA: &[u8] = include_bytes!("../assets/icons/vodka.png");
+const ICON_VODKA_RDNA: &[u8] = include_bytes!("../assets/icons/vodka-rdna.png");
 const ICON_PENGVIN: &[u8] = include_bytes!("../assets/icons/pengvin.png");
 
 // Warm charcoal surfaces, one sunset accent, crisp semantic pill tints.
@@ -312,7 +313,11 @@ fn load_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<Texture
 
 fn load_default_build_icons(ctx: &egui::Context) -> BTreeMap<String, TextureHandle> {
     let mut map = BTreeMap::new();
-    for (id, bytes) in [("vodka", ICON_VODKA), ("pengvin", ICON_PENGVIN)] {
+    for (id, bytes) in [
+        ("vodka", ICON_VODKA),
+        ("vodka-rdna", ICON_VODKA_RDNA),
+        ("pengvin", ICON_PENGVIN),
+    ] {
         if let Some(tex) = load_texture(ctx, &format!("build-icon-{id}"), bytes) {
             map.insert(id.to_string(), tex);
         }
@@ -865,7 +870,7 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let current = core.settings.current_build.clone();
     let builds: Vec<Build> = core.builds.clone();
     for build in &builds {
-        if (cfg!(windows) && build.id == "pengvin")
+        if !build.supported_on_current_os()
             || core
                 .settings
                 .hide_legacy_builds
@@ -1486,13 +1491,14 @@ fn draw_portwatch_strip(ui: &mut egui::Ui, state: &mut UiState, pw_id: &str) {
 }
 
 fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
+    let os_filter_label = if cfg!(windows) { "Windows" } else { "Linux" };
     ui.horizontal(|ui| {
         ui.add_sized(
             [190.0, 26.0],
             TextEdit::singleline(&mut state.tracker_query).hint_text("Search builds"),
         );
         filter_pill(ui, "In launcher", &mut state.tracker_mine_only);
-        filter_pill(ui, "Linux", &mut state.tracker_linux_only);
+        filter_pill(ui, os_filter_label, &mut state.tracker_linux_only);
         if ui
             .add_enabled(
                 !state.portwatch_loading,
@@ -1570,6 +1576,7 @@ fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
     let mine: std::collections::BTreeSet<String> = core
         .builds
         .iter()
+        .filter(|build| build.supported_on_current_os())
         .map(|build| model::portwatch_id(build, &core.values(&build.id)))
         .filter(|id| !id.is_empty())
         .collect();
@@ -1582,7 +1589,7 @@ fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
             if state.tracker_mine_only && !mine.contains(id.as_str()) {
                 return false;
             }
-            if state.tracker_linux_only && !stats.has_os("Linux") {
+            if state.tracker_linux_only && !stats.has_os(os_filter_label) {
                 return false;
             }
             if query.is_empty() {
@@ -2418,14 +2425,15 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
             ui.horizontal(|ui| {
                 let native = build.is_native();
                 if !native
+                    && !cfg!(windows)
                     && ui
                         .add_enabled(!any_busy, egui::Button::new("Check setup"))
                         .clicked()
                 {
                     state.actions.push(Action::CheckSetup);
                 }
-                if native
-                    && !build.setup_command.trim().is_empty()
+                if (native || cfg!(windows))
+                    && !build.effective_setup_command().is_empty()
                     && ui
                         .add_enabled(
                             !any_busy && !run_missing,
@@ -2437,6 +2445,7 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
                 }
                 let supports_install = meta.as_ref().map(|m| m.supports_install).unwrap_or(false);
                 if !native
+                    && !cfg!(windows)
                     && supports_install
                     && ui
                         .add_enabled(!any_busy, egui::Button::new("Install shader compiler"))
@@ -2624,23 +2633,25 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let mut default_build = core.settings.current_build.clone();
     let mut hidden = core.settings.hide_legacy_builds.clone();
 
-    group_title(ui, "Overlay");
-    ui.checkbox(
-        &mut mangohud,
-        RichText::new("MangoHud").size(13.0).color(TEXT),
-    );
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Config").size(12.0).color(MUTED));
-        let width = (ui.available_width() - 10.0).max(200.0);
-        ui.add_sized(
-            [width, 26.0],
-            TextEdit::singleline(&mut mangohud_config).hint_text("fps,frametime"),
+    if !cfg!(windows) {
+        group_title(ui, "Overlay");
+        ui.checkbox(
+            &mut mangohud,
+            RichText::new("MangoHud").size(13.0).color(TEXT),
         );
-    });
-    ui.add_space(14.0);
-    hairline(ui);
-    ui.add_space(14.0);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Config").size(12.0).color(MUTED));
+            let width = (ui.available_width() - 10.0).max(200.0);
+            ui.add_sized(
+                [width, 26.0],
+                TextEdit::singleline(&mut mangohud_config).hint_text("fps,frametime"),
+            );
+        });
+        ui.add_space(14.0);
+        hairline(ui);
+        ui.add_space(14.0);
+    }
 
     group_title(ui, "Saves");
     ui.horizontal(|ui| {
@@ -2678,6 +2689,7 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         let current_name = core
             .builds
             .iter()
+            .filter(|build| build.supported_on_current_os())
             .find(|build| build.id == default_build)
             .map(|build| build.name.clone())
             .unwrap_or_else(|| "Select a build".to_string());
@@ -2685,7 +2697,11 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             .width(180.0)
             .selected_text(current_name)
             .show_ui(ui, |ui| {
-                for build in &core.builds {
+                for build in core
+                    .builds
+                    .iter()
+                    .filter(|build| build.supported_on_current_os())
+                {
                     ui.selectable_value(&mut default_build, build.id.clone(), &build.name);
                 }
             });
@@ -2702,7 +2718,11 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     ui.add_space(14.0);
 
     group_title(ui, "Builds");
-    for build in &core.builds {
+    for build in core
+        .builds
+        .iter()
+        .filter(|build| build.supported_on_current_os())
+    {
         let mut visible = !hidden.iter().any(|id| id == &build.id);
         if ui
             .checkbox(
@@ -3152,7 +3172,7 @@ fn draw_download_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
     }
     let target = model::build_path(build, &values);
     let repo = build.download.repo.clone();
-    let asset_glob = build.download.asset_glob.clone();
+    let asset_glob = build.download.effective_asset_glob().to_string();
     let name = build.name.clone();
     let mut download = false;
     let mut cancel = false;

@@ -10,10 +10,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const SELF_REPO: &str = "Cryptorial0/Lucid";
+
 #[cfg(unix)]
-pub const SELF_ASSET_GLOB: &str = "lucid-linux-*";
+pub fn self_asset_glob() -> &'static str {
+    if std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .is_some()
+    {
+        "lucid-linux-*.AppImage"
+    } else {
+        "lucid-linux-*|!*.AppImage"
+    }
+}
+
 #[cfg(windows)]
-pub const SELF_ASSET_GLOB: &str = "lucid-windows-*.exe";
+pub fn self_asset_glob() -> &'static str {
+    "lucid-windows-*.exe"
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Asset {
@@ -104,7 +117,7 @@ pub fn self_version() -> String {
 /// than the running binary.
 pub fn check_self() -> Result<Option<SelfUpdateInfo>, String> {
     let installed = self_version();
-    let Some((tag, asset)) = check(SELF_REPO, SELF_ASSET_GLOB)? else {
+    let Some((tag, asset)) = check(SELF_REPO, self_asset_glob())? else {
         return Ok(None);
     };
     if !self_should_update(&installed, &tag) {
@@ -133,6 +146,39 @@ pub fn select_asset(payload: &str, asset_glob: &str) -> Result<Option<(String, A
     Ok(select_from_releases(&releases, asset_glob))
 }
 
+/// Match an asset name against a `|`-separated glob specification where
+/// `!pattern` clauses exclude matching assets (e.g. `LarpMoreBetter-*.zip|!*-dropin.zip`).
+pub fn matches_asset_glob(asset_glob: &str, name: &str) -> bool {
+    let mut positives = Vec::new();
+    let mut negatives = Vec::new();
+    for part in asset_glob.split('|') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(excluded) = trimmed.strip_prefix('!') {
+            let excluded = excluded.trim();
+            if !excluded.is_empty() {
+                negatives.push(excluded);
+            }
+        } else {
+            positives.push(trimmed);
+        }
+    }
+    if positives.is_empty() {
+        return false;
+    }
+    if negatives
+        .iter()
+        .any(|pattern| util::wildcard_match(pattern, name))
+    {
+        return false;
+    }
+    positives
+        .iter()
+        .any(|pattern| util::wildcard_match(pattern, name))
+}
+
 fn select_from_releases(releases: &[Release], asset_glob: &str) -> Option<(String, Asset)> {
     for stable_only in [true, false] {
         for release in releases {
@@ -140,7 +186,7 @@ fn select_from_releases(releases: &[Release], asset_glob: &str) -> Option<(Strin
                 continue;
             }
             for asset in &release.assets {
-                if util::wildcard_match(asset_glob, &asset.name) {
+                if matches_asset_glob(asset_glob, &asset.name) {
                     return Some((release.tag_name.clone(), asset.clone()));
                 }
             }
@@ -367,18 +413,24 @@ fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
 
 #[cfg(windows)]
 fn has_exe(dir: &Path) -> bool {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| {
-            let p = entry.path();
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("exe"))
-                    .unwrap_or(false)
-        })
+    for candidate in [dir.to_path_buf(), dir.join("bin")] {
+        let found = fs::read_dir(&candidate)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let p = entry.path();
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("exe"))
+                        .unwrap_or(false)
+            });
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(windows)]
@@ -762,14 +814,61 @@ fn fetch_linux_wrapper(contents_url: &str, dest_linux_dir: &Path) -> Result<(), 
     Ok(())
 }
 
+fn extract_release_archive(
+    asset_name: &str,
+    archive: &Path,
+    extract_dir: &Path,
+) -> Result<(), String> {
+    fs::create_dir_all(extract_dir).map_err(|err| format!("{}: {err}", extract_dir.display()))?;
+    let lower = asset_name.to_lowercase();
+    if lower.ends_with(".zip") {
+        extract_zip(archive, extract_dir)
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        extract_tar_gz(archive, extract_dir)
+    } else {
+        Err(format!("Unsupported build archive: {asset_name}"))
+    }
+}
+
+/// Download and extract a fresh build from a `DownloadSpec`.
+/// Supports optional `base_repo` + `base_asset_glob` extracted first before
+/// overlaying the build archive, plus `linux_wrapper_url` fallback on Linux.
+pub fn download_build_spec(
+    spec: &crate::model::DownloadSpec,
+    dest: &Path,
+) -> Result<String, String> {
+    let repo = spec.repo.trim();
+    let asset_glob = spec.effective_asset_glob();
+    download_build_with_base(
+        repo,
+        asset_glob,
+        spec.base_repo.trim(),
+        spec.base_asset_glob.trim(),
+        spec.linux_wrapper_url.trim(),
+        dest,
+    )
+}
+
 /// Download and extract a fresh build from the newest matching release asset.
 /// Supports .zip and .tar.gz/.tgz archives that contain `linux/run.sh`, or fall
 /// back to `linux_wrapper_url` when the archive omits the Linux wrapper.
 /// Extraction happens beside the destination and is renamed into place only
 /// after it is complete; an existing non-empty folder is never overwritten.
+#[allow(dead_code)]
 pub fn download_build(
     repo: &str,
     asset_glob: &str,
+    linux_wrapper_url: &str,
+    dest: &Path,
+) -> Result<String, String> {
+    download_build_with_base(repo, asset_glob, "", "", linux_wrapper_url, dest)
+}
+
+fn download_build_with_base(
+    repo: &str,
+    asset_glob: &str,
+    base_repo: &str,
+    base_asset_glob: &str,
     linux_wrapper_url: &str,
     dest: &Path,
 ) -> Result<String, String> {
@@ -784,9 +883,33 @@ pub fn download_build(
             ));
         }
     }
+    let has_base = !base_repo.is_empty() && !base_asset_glob.is_empty();
+    let base_found = if has_base {
+        Some(check(base_repo, base_asset_glob)?.ok_or_else(|| {
+            format!("No base release asset matching {base_asset_glob} in {base_repo}")
+        })?)
+    } else {
+        None
+    };
     let (tag, asset) = check(repo, asset_glob)?
         .ok_or_else(|| format!("No release asset matching {asset_glob} in {repo}"))?;
     let temp = util::TempDir::new("download-build");
+
+    let base_root = if let Some((_, base_asset)) = base_found {
+        let base_archive = temp.path.join(format!("base-{}", base_asset.name));
+        download_file(
+            &base_asset.browser_download_url,
+            &base_archive,
+            "download base runtime",
+            "900",
+        )?;
+        let base_extract = temp.path.join("extracted-base");
+        extract_release_archive(&base_asset.name, &base_archive, &base_extract)?;
+        Some(find_content_root(&base_extract)?)
+    } else {
+        None
+    };
+
     let archive = temp.path.join(&asset.name);
     download_file(
         &asset.browser_download_url,
@@ -795,27 +918,27 @@ pub fn download_build(
         "900",
     )?;
     let extract_dir = temp.path.join("extracted");
-    fs::create_dir_all(&extract_dir).map_err(|err| format!("{}: {err}", extract_dir.display()))?;
-    let lower = asset.name.to_lowercase();
-    if lower.ends_with(".zip") {
-        extract_zip(&archive, &extract_dir)?;
-    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        extract_tar_gz(&archive, &extract_dir)?;
-    } else {
-        return Err(format!("Unsupported build archive: {}", asset.name));
-    }
+    extract_release_archive(&asset.name, &archive, &extract_dir)?;
+
     let wrapper_url = if cfg!(windows) {
         ""
     } else {
         linux_wrapper_url.trim()
     };
+    let base_has_linux_run = base_root
+        .as_ref()
+        .map(|r| r.join("linux").join("run.sh").is_file())
+        .unwrap_or(false);
     let (root, needs_wrapper) = match find_build_root(&extract_dir) {
         Ok(root) => (root, false),
         Err(err) => {
-            if wrapper_url.is_empty() {
+            if base_has_linux_run {
+                (find_content_root(&extract_dir)?, false)
+            } else if !wrapper_url.is_empty() {
+                (find_content_root(&extract_dir)?, true)
+            } else {
                 return Err(err);
             }
-            (find_content_root(&extract_dir)?, true)
         }
     };
 
@@ -834,6 +957,12 @@ pub fn download_build(
         util::now_nanos()
     ));
     fs::create_dir_all(&staging).map_err(|err| format!("{}: {err}", staging.display()))?;
+    if let Some(base_root) = &base_root {
+        if let Err(err) = copy_tree_over(base_root, &staging) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+    }
     if let Err(err) = copy_tree_over(&root, &staging) {
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
@@ -912,7 +1041,9 @@ pub fn apply_self(info: &SelfUpdateInfo) -> Result<PathBuf, String> {
     download_file(&info.asset_url, &staging, "update Lucid", "600")?;
     let exe = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
     #[cfg(unix)]
-    let target = if exe.file_name().and_then(|name| name.to_str()) == Some("lucid") {
+    let target = if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        PathBuf::from(appimage)
+    } else if exe.file_name().and_then(|name| name.to_str()) == Some("lucid") {
         exe
     } else {
         crate::model::home_dir().join(".local/bin/lucid")

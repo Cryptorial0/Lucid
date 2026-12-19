@@ -206,14 +206,15 @@ impl Core {
             warnings,
         };
         if core.settings.current_build.is_empty()
-            || !core
-                .builds
-                .iter()
-                .any(|build| build.id == core.settings.current_build)
+            || !core.builds.iter().any(|build| {
+                build.id == core.settings.current_build && build.supported_on_current_os()
+            })
         {
             core.settings.current_build = core
                 .builds
-                .first()
+                .iter()
+                .find(|build| build.supported_on_current_os())
+                .or_else(|| core.builds.first())
                 .map(|build| build.id.clone())
                 .unwrap_or_default();
         }
@@ -242,14 +243,15 @@ impl Core {
     }
 
     pub fn active_build(&self) -> Option<&Build> {
-        if let Some(build) = self
-            .builds
-            .iter()
-            .find(|build| build.id == self.settings.current_build)
-        {
+        if let Some(build) = self.builds.iter().find(|build| {
+            build.id == self.settings.current_build && build.supported_on_current_os()
+        }) {
             return Some(build);
         }
-        self.builds.first()
+        self.builds
+            .iter()
+            .find(|build| build.supported_on_current_os())
+            .or_else(|| self.builds.first())
     }
 
     pub fn values(&self, build_id: &str) -> model::BuildValues {
@@ -300,7 +302,7 @@ impl Core {
             &self.saves_dir(),
             &self.log_dir.join(format!("{}.log", build.id)),
         );
-        if self.settings.mangohud {
+        if !cfg!(windows) && self.settings.mangohud {
             env.insert("MANGOHUD".to_string(), "1".to_string());
             let config = self.settings.mangohud_config.trim();
             if !config.is_empty() {
@@ -318,9 +320,15 @@ impl Core {
         } else if !self
             .builds
             .iter()
-            .any(|build| build.id == self.settings.current_build)
+            .any(|build| build.id == self.settings.current_build && build.supported_on_current_os())
         {
-            self.settings.current_build = self.builds[0].id.clone();
+            self.settings.current_build = self
+                .builds
+                .iter()
+                .find(|build| build.supported_on_current_os())
+                .unwrap_or(&self.builds[0])
+                .id
+                .clone();
         }
         registry.warnings
     }
@@ -441,6 +449,7 @@ impl App {
             .core
             .builds
             .iter()
+            .filter(|build| build.supported_on_current_os())
             .map(|build| {
                 format!(
                     "{} {}",
@@ -1218,22 +1227,34 @@ impl App {
         let Some(build) = self.core.active_build().cloned() else {
             return;
         };
-        if build.is_native() {
-            let setup_cmd = build.setup_command.trim().to_string();
-            if setup_cmd.is_empty() {
+        let values = self.core.values(&build.id);
+        let build_dir = model::build_path(&build, &values);
+        if build.is_native() || cfg!(windows) {
+            let raw_cmd = build.effective_setup_command();
+            if raw_cmd.is_empty() {
                 self.show_alert(
                     "No setup script",
-                    format!("{} is a native build and has no setup.sh.", build.name),
+                    format!("{} has no setup command configured.", build.name),
                 );
                 return;
             }
+            let setup_cmd = raw_cmd.replace("{build_dir}", &build_dir.to_string_lossy());
             self.ui.push_log(format!("$ {setup_cmd}"));
             self.ui.status = format!("Setting up {}...", build.name);
             self.ui.running = true;
+            #[cfg(windows)]
+            let argv = vec!["cmd".to_string(), "/C".to_string(), setup_cmd];
+            #[cfg(not(windows))]
+            let argv = vec!["sh".to_string(), "-c".to_string(), setup_cmd];
+            let cwd = if build_dir.is_dir() {
+                build_dir
+            } else {
+                model::home_dir()
+            };
             if let Err(err) = spawn_process(
-                vec!["sh".to_string(), "-c".to_string(), setup_cmd],
+                argv,
                 BTreeMap::new(),
-                Some(model::home_dir()),
+                Some(cwd),
                 false,
                 self.tx.clone(),
                 self.ctx.clone(),
@@ -1245,7 +1266,6 @@ impl App {
             }
             return;
         }
-        let values = self.core.values(&build.id);
         let setup = model::build_linux_dir(&build, &values).join("setup.sh");
         if !setup.is_file() {
             self.show_alert(
@@ -1524,9 +1544,9 @@ impl App {
         }
         let values = self.core.values(&build.id);
         let target = model::build_path(&build, &values);
-        let repo = build.download.repo.trim().to_string();
-        let asset_glob = build.download.effective_asset_glob().to_string();
-        let wrapper_url = build.download.linux_wrapper_url.trim().to_string();
+        let download_spec = build.download.clone();
+        let repo = download_spec.repo.trim().to_string();
+        let asset_glob = download_spec.effective_asset_glob().to_string();
         let name = build.name.clone();
         self.ui.download_prompt = None;
         self.ui.downloading_build = Some(build.id.clone());
@@ -1542,7 +1562,7 @@ impl App {
         let ctx = self.ctx.clone();
         let build_id = build.id.clone();
         std::thread::spawn(move || {
-            let result = updater::download_build(&repo, &asset_glob, &wrapper_url, &target);
+            let result = updater::download_build_spec(&download_spec, &target);
             let _ = tx.send(Event::BuildDownloaded { build_id, result });
             ctx.request_repaint();
         });
@@ -1794,7 +1814,7 @@ impl App {
         };
         let path = PathBuf::from(&folder);
         let valid = if cfg!(windows) {
-            ["larp.exe", "vodka.exe", "kovak.exe"]
+            ["larp.exe", "bin/larp.exe", "vodka.exe", "kovak.exe"]
                 .iter()
                 .any(|exe| path.join(exe).is_file())
         } else {
@@ -1802,7 +1822,7 @@ impl App {
         };
         if !valid {
             let expected = if cfg!(windows) {
-                "larp.exe / vodka.exe / kovak.exe"
+                "larp.exe / bin\\larp.exe / vodka.exe / kovak.exe"
             } else {
                 "linux/run.sh"
             };
@@ -2191,22 +2211,32 @@ fn slug(name: &str) -> String {
 }
 
 fn detect_template(path: &Path) -> String {
-    let Ok(read_dir) = fs::read_dir(path) else {
-        return String::new();
-    };
-    let names: Vec<String> = read_dir
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
-        .filter(|name| name.ends_with(".exe"))
-        .collect();
+    let mut names = Vec::new();
+    for dir in [path.to_path_buf(), path.join("bin")] {
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if name.ends_with(".exe") {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    let path_lower = path.to_string_lossy().to_lowercase();
     if names.iter().any(|name| name.contains("kovak")) {
         return "kovak".to_string();
     }
     if names.iter().any(|name| name.contains("vodka")) {
+        if path_lower.contains("rdna") {
+            return "vodka-rdna".to_string();
+        }
         return "vodka".to_string();
     }
     if names.iter().any(|name| name.contains("larp")) {
-        if path.to_string_lossy().to_lowercase().contains("amd") {
+        if path_lower.contains("more-better") || path_lower.contains("larpmorebetter") {
+            return "larp-more-better".to_string();
+        }
+        if path_lower.contains("amd") {
             return "larp-amd".to_string();
         }
         return "larp".to_string();

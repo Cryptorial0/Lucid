@@ -120,7 +120,16 @@ fn registry_merges_overlay_and_adds_builds() {
         .collect();
     assert_eq!(
         ids,
-        ["larp", "larp-amd", "vodka", "extra", "kovak", "pengvin"]
+        [
+            "larp",
+            "larp-amd",
+            "larp-more-better",
+            "vodka",
+            "vodka-rdna",
+            "extra",
+            "kovak",
+            "pengvin"
+        ]
     );
     assert_eq!(
         registry
@@ -147,7 +156,7 @@ fn registry_merges_overlay_and_adds_builds() {
 fn default_registry_is_valid() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
-    assert_eq!(registry.builds.len(), 5);
+    assert_eq!(registry.builds.len(), 7);
     for build in &registry.builds {
         assert!(!build.path.is_empty());
         assert!(!build.linux_dir.is_empty());
@@ -679,6 +688,22 @@ fn lucid_self_update_version_compare() {
     assert!(updater::self_should_update("", "v1.0.0"));
     assert!(!updater::self_should_update("1.0.0", ""));
     assert!(updater::self_should_update("dev", "v1.0.0"));
+    assert!(updater::matches_asset_glob(
+        "lucid-linux-*|!*.AppImage",
+        "lucid-linux-x86_64"
+    ));
+    assert!(!updater::matches_asset_glob(
+        "lucid-linux-*|!*.AppImage",
+        "lucid-linux-x86_64.AppImage"
+    ));
+    assert!(updater::matches_asset_glob(
+        "lucid-linux-*.AppImage",
+        "lucid-linux-x86_64.AppImage"
+    ));
+    assert!(updater::matches_asset_glob(
+        "lucid-windows-*.exe",
+        "lucid-windows-x86_64.exe"
+    ));
 }
 
 #[cfg(unix)]
@@ -706,6 +731,28 @@ fn self_update_installs_elf_atomically() {
     fs::write(&staging, b"\x7fELFnewer-binary").unwrap();
     updater::install_self_binary(&staging, &target).unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"\x7fELFnewer-binary");
+}
+
+#[cfg(windows)]
+#[test]
+fn self_update_installs_pe_atomically() {
+    let temp = temp("self-install-win");
+    let staging = temp.path.join("lucid.new");
+    let target = temp.path.join("bin/lucid.exe");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&staging, b"not pe").unwrap();
+    let err = updater::install_self_binary(&staging, &target).unwrap_err();
+    assert!(err.contains("not a Windows executable"));
+    assert!(!target.exists());
+
+    fs::write(&staging, b"MZfake-binary").unwrap();
+    updater::install_self_binary(&staging, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"MZfake-binary");
+
+    fs::write(&staging, b"MZnewer-binary").unwrap();
+    updater::install_self_binary(&staging, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"MZnewer-binary");
+    assert!(target.with_extension("exe.old").is_file());
 }
 
 #[test]
@@ -784,6 +831,23 @@ fn default_registry_has_live_release_sources() {
         larp_amd.update.repo,
         "https://git.gtahub.st/github/iceboerg00--larp-amd"
     );
+    let lmp = find("larp-more-better");
+    assert!(lmp.download_available());
+    assert_eq!(lmp.download.repo, "larp-more-better/larp-more-better");
+    assert_eq!(lmp.update.repo, "larp-more-better/larp-more-better");
+    assert_eq!(lmp.exe_hint, "bin/larp.exe");
+    assert_eq!(lmp.portwatch, "larp-more-better");
+    assert!(lmp.supported_on_os("windows"));
+    assert!(!lmp.supported_on_os("linux"));
+    let vodka_rdna = find("vodka-rdna");
+    assert!(vodka_rdna.download_available());
+    assert_eq!(vodka_rdna.download.repo, "VGLALALA/vodka-rdna");
+    assert_eq!(vodka_rdna.download.base_repo, "skuza-oss/vodka");
+    assert_eq!(vodka_rdna.download.base_asset_glob, "vodka-win64.zip");
+    assert_eq!(vodka_rdna.update.repo, "VGLALALA/vodka-rdna");
+    assert_eq!(vodka_rdna.portwatch, "vodka-rdna");
+    assert!(vodka_rdna.supported_on_os("linux"));
+    assert!(vodka_rdna.supported_on_os("windows"));
     let kovak = find("kovak");
     assert!(kovak.download_available());
     assert_eq!(kovak.update.repo, "Diegodevcpp/Kovak");
@@ -796,6 +860,295 @@ fn default_registry_has_live_release_sources() {
     assert!(pengvin.can_auto_install());
     assert_eq!(pengvin.portwatch, "pengvin");
     assert_eq!(pengvin.version.file, "channel");
+    assert!(pengvin.supported_on_os("linux"));
+    assert!(!pengvin.supported_on_os("windows"));
+}
+
+#[test]
+fn platform_support_filters_linux_and_windows_builds() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let linux_ids: Vec<&str> = registry
+        .builds
+        .iter()
+        .filter(|b| b.supported_on_os("linux"))
+        .map(|b| b.id.as_str())
+        .collect();
+    assert_eq!(
+        linux_ids,
+        [
+            "larp",
+            "larp-amd",
+            "vodka",
+            "vodka-rdna",
+            "kovak",
+            "pengvin"
+        ]
+    );
+    let win_ids: Vec<&str> = registry
+        .builds
+        .iter()
+        .filter(|b| b.supported_on_os("windows"))
+        .map(|b| b.id.as_str())
+        .collect();
+    assert_eq!(
+        win_ids,
+        [
+            "larp",
+            "larp-amd",
+            "larp-more-better",
+            "vodka",
+            "vodka-rdna",
+            "kovak"
+        ]
+    );
+
+    let temp = temp("platform-fallback");
+    let cfg = temp.path.join("config");
+    fs::create_dir_all(&cfg).unwrap();
+    let unsupported = if cfg!(windows) {
+        "pengvin"
+    } else {
+        "larp-more-better"
+    };
+    fs::write(
+        cfg.join("settings.json"),
+        serde_json::to_string(&json!({"current_build": unsupported})).unwrap(),
+    )
+    .unwrap();
+    let core = Core::open(cfg, temp.path.join("data"), Vec::new(), false);
+    assert_eq!(core.settings.current_build, "larp");
+    assert_eq!(core.active_build().unwrap().id, "larp");
+}
+
+#[test]
+fn windows_command_and_environment_match_native_cli() {
+    let temp = temp("win-cli");
+    let build_dir = temp.path.join("LarpMoreBetter");
+    fs::create_dir_all(build_dir.join("bin").join("fsr")).unwrap();
+    fs::write(build_dir.join("bin/larp.exe"), b"MZ").unwrap();
+    fs::write(
+        build_dir.join("bin/fsr/amd_fidelityfx_loader_dx12.dll"),
+        b"MZ",
+    )
+    .unwrap();
+
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let mut lmp = registry
+        .builds
+        .into_iter()
+        .find(|b| b.id == "larp-more-better")
+        .unwrap();
+    lmp.path = build_dir.to_string_lossy().into_owned();
+
+    let vals = BuildValues::default();
+    let game_dir = temp.path.join("GTAVI");
+    let expected_exe = game_dir
+        .join("game_scarlett_master.exe")
+        .to_string_lossy()
+        .into_owned();
+    let expected_larp = build_dir
+        .join("bin")
+        .join("larp.exe")
+        .to_string_lossy()
+        .into_owned();
+
+    let play_cmd = model::build_command_for_os(
+        &lmp,
+        &vals,
+        &game_dir.to_string_lossy(),
+        "--stream-budget 8000",
+        "",
+        false,
+        true,
+    );
+    assert_eq!(
+        play_cmd,
+        vec![
+            expected_larp.clone(),
+            "run".to_string(),
+            expected_exe.clone(),
+            "--execute".to_string(),
+            "--console".to_string(),
+            "series-x".to_string(),
+            "--stream-budget".to_string(),
+            "8000".to_string(),
+            "--".to_string(),
+            "-skipToIIS".to_string(),
+        ]
+    );
+
+    let dry_cmd =
+        model::build_command_for_os(&lmp, &vals, &game_dir.to_string_lossy(), "", "", true, true);
+    assert_eq!(
+        dry_cmd,
+        vec![
+            expected_larp,
+            "run".to_string(),
+            expected_exe,
+            "--console".to_string(),
+            "series-x".to_string(),
+            "--".to_string(),
+            "-skipToIIS".to_string(),
+        ]
+    );
+
+    let saves = temp.path.join("saves");
+    let log = temp.path.join("lmp.log");
+    let env = model::build_environment_for_os(
+        &lmp,
+        &vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        &saves,
+        &log,
+        true,
+    );
+    assert_eq!(env["LARP_DATA_DIR"], saves.to_string_lossy());
+    assert_eq!(
+        env["LARP_FSR_PATH"],
+        build_dir.join("bin").join("fsr").to_string_lossy()
+    );
+}
+
+#[test]
+fn multi_glob_and_version_fallbacks_work() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let mut lmp = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "larp-more-better")
+        .unwrap()
+        .clone();
+    let glob = &lmp.download.asset_glob;
+    assert!(updater::matches_asset_glob(
+        glob,
+        "larp-more-better-v0.6.3-universal.zip"
+    ));
+    assert!(updater::matches_asset_glob(
+        glob,
+        "LarpMoreBetter-0.7.0-experimental.zip"
+    ));
+    assert!(!updater::matches_asset_glob(
+        glob,
+        "LarpMoreBetter-0.7.0-hotfix2-dropin.zip"
+    ));
+    assert!(!updater::matches_asset_glob(
+        glob,
+        "LarpMoreBetter-0.7.0.SHA256SUMS.txt"
+    ));
+
+    let temp = temp("lmp-ver");
+    lmp.path = temp.path.to_string_lossy().into_owned();
+    fs::write(
+        temp.path.join("BUILD.txt"),
+        "larp-more-better v0.6.3 for Windows x64\r\nversion=v0.6.3\r\n",
+    )
+    .unwrap();
+    assert_eq!(
+        model::build_version(&lmp, &BuildValues::default()),
+        "v0.6.3"
+    );
+
+    fs::create_dir_all(temp.path.join("bin")).unwrap();
+    fs::write(
+        temp.path.join("bin/BUILD.txt"),
+        "LarpMoreBetter 0.7.0-experimental for Windows x64\r\nversion=0.7.0-experimental\r\n",
+    )
+    .unwrap();
+    assert_eq!(
+        model::build_version(&lmp, &BuildValues::default()),
+        "0.7.0-experimental"
+    );
+
+    let mut vrdna = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "vodka-rdna")
+        .unwrap()
+        .clone();
+    vrdna.path = temp.path.to_string_lossy().into_owned();
+    fs::write(
+        temp.path.join("CHANGELOG.md"),
+        "# Changelog\n\n## 1.5.0-pre.1 - upstream VODKA 0.8.1\n\n## 1.4.2\n",
+    )
+    .unwrap();
+    assert_eq!(
+        model::build_version(&vrdna, &BuildValues::default()),
+        "1.5.0-pre.1"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "live check of larp-more-better release API and vodka-rdna base+overlay install"]
+fn live_verify_lmp_and_vodka_rdna() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let lmp = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "larp-more-better")
+        .unwrap();
+    let (lmp_tag, lmp_asset) =
+        updater::check(&lmp.download.repo, lmp.download.effective_asset_glob())
+            .expect("lmp check failed")
+            .expect("no lmp asset matched");
+    eprintln!(
+        "[larp-more-better] matched tag={} asset={} ({} bytes)",
+        lmp_tag, lmp_asset.name, lmp_asset.size
+    );
+    assert!(!lmp_asset.name.contains("dropin"));
+    assert!(lmp_asset.name.ends_with(".zip"));
+
+    let vrdna = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "vodka-rdna")
+        .unwrap();
+    let temp = temp("live-vrdna");
+    let dest = temp.path.join("vodka-rdna");
+    let tag = updater::download_build_spec(&vrdna.download, &dest)
+        .expect("vodka-rdna download_build_spec failed");
+    assert!(dest.join("vodka.exe").is_file(), "vodka.exe missing");
+    assert!(
+        dest.join("vodka-znver5.exe").is_file(),
+        "vodka-znver5.exe missing (overlay did not apply)"
+    );
+    let has_dxil = fs::read_dir(dest.join("shader-replace"))
+        .expect("shader-replace dir missing from base")
+        .flatten()
+        .any(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("dxil"))
+                .unwrap_or(false)
+        });
+    assert!(has_dxil, "no .dxil shaders found in shader-replace");
+    let run_sh = dest.join("linux/run.sh");
+    assert!(run_sh.is_file(), "linux/run.sh missing");
+    assert!(
+        fs::metadata(&run_sh).unwrap().permissions().mode() & 0o111 != 0,
+        "linux/run.sh not executable"
+    );
+    let vals = BuildValues {
+        path: dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let detected = model::build_version(vrdna, &vals);
+    assert!(!detected.is_empty(), "vodka-rdna version empty");
+    let help = std::process::Command::new(&run_sh)
+        .arg("--help")
+        .current_dir(&dest)
+        .output()
+        .expect("run.sh --help failed to spawn");
+    assert!(help.status.success(), "run.sh --help exited non-zero");
+    eprintln!(
+        "[vodka-rdna] OK tag={} detected_version={} dxil=true run.sh=--help ok",
+        tag, detected
+    );
 }
 
 #[cfg(unix)]
@@ -810,7 +1163,7 @@ fn live_auto_install_all_five_builds() {
     let dummy_game = temp.path.join("dummy-game");
     fs::create_dir_all(&dummy_game).unwrap();
 
-    for id in ["larp", "larp-amd", "vodka", "kovak"] {
+    for id in ["larp", "larp-amd", "vodka", "vodka-rdna", "kovak"] {
         let build = registry
             .builds
             .iter()
@@ -818,16 +1171,14 @@ fn live_auto_install_all_five_builds() {
             .unwrap_or_else(|| panic!("missing build {id}"));
         let dest = temp.path.join(id);
         eprintln!(
-            "[{id}] downloading from {} ({}) wrapper={}",
-            build.download.repo, build.download.asset_glob, build.download.linux_wrapper_url
+            "[{id}] downloading from {} ({}) base={} wrapper={}",
+            build.download.repo,
+            build.download.asset_glob,
+            build.download.base_repo,
+            build.download.linux_wrapper_url
         );
-        let tag = updater::download_build(
-            &build.download.repo,
-            &build.download.asset_glob,
-            &build.download.linux_wrapper_url,
-            &dest,
-        )
-        .unwrap_or_else(|err| panic!("[{id}] download_build failed: {err}"));
+        let tag = updater::download_build_spec(&build.download, &dest)
+            .unwrap_or_else(|err| panic!("[{id}] download_build_spec failed: {err}"));
         assert!(!tag.is_empty(), "[{id}] empty tag");
         let values = model::BuildValues {
             path: dest.to_string_lossy().into_owned(),
@@ -1003,7 +1354,7 @@ fn core_loads_registry_and_shared_saves() {
         vec![legacy],
         false,
     );
-    assert_eq!(core.builds.len(), 5);
+    assert_eq!(core.builds.len(), 7);
     assert_eq!(core.settings.current_build, "larp");
     assert!(core
         .saves_dir()

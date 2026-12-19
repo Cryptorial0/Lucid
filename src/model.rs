@@ -145,6 +145,8 @@ pub struct Build {
     pub prefix_default: String,
     /// Build id in the PortWatch VI community data, for mods and Lab stats.
     pub portwatch: String,
+    /// Supported operating systems (`"linux"`, `"windows"`). Empty means all.
+    pub platforms: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub options: Vec<BuildOption>,
     pub runner_env: Option<String>,
@@ -163,6 +165,9 @@ pub struct Build {
     /// Optional shell command Lucid runs to set up native build dependencies
     /// (e.g. `pengvin setup` for patched RADV and upscalers).
     pub setup_command: String,
+    /// Optional Windows command Lucid runs to install build runtimes
+    /// (e.g. `scripts/get-runtimes.ps1` for D3D12 and FSR).
+    pub win_setup_command: String,
     /// Optional local path override for the build icon.
     pub icon: String,
     pub version: VersionSpec,
@@ -181,6 +186,7 @@ impl Default for Build {
             env_prefix: "LARP".to_string(),
             prefix_default: String::new(),
             portwatch: String::new(),
+            platforms: Vec::new(),
             env: BTreeMap::new(),
             options: Vec::new(),
             runner_env: None,
@@ -191,6 +197,7 @@ impl Default for Build {
             install_hint: String::new(),
             installer: String::new(),
             setup_command: String::new(),
+            win_setup_command: String::new(),
             icon: String::new(),
             version: VersionSpec::default(),
         }
@@ -214,9 +221,36 @@ impl Build {
         !self.command.trim().is_empty()
     }
 
+    /// True when the build supports the named OS (`"linux"`, `"windows"`).
+    pub fn supported_on_os(&self, os: &str) -> bool {
+        self.platforms.is_empty()
+            || self
+                .platforms
+                .iter()
+                .any(|platform| platform.eq_ignore_ascii_case(os))
+    }
+
+    /// True when the build runs on the current operating system.
+    pub fn supported_on_current_os(&self) -> bool {
+        self.supported_on_os(std::env::consts::OS)
+    }
+
+    /// Platform-appropriate runtime setup command (`setup_command` on Unix,
+    /// `win_setup_command` on Windows).
+    pub fn effective_setup_command(&self) -> &str {
+        #[cfg(windows)]
+        {
+            return self.win_setup_command.trim();
+        }
+        #[cfg(not(windows))]
+        {
+            self.setup_command.trim()
+        }
+    }
+
     /// True when the registry entry has a release source for fresh installs.
     pub fn download_available(&self) -> bool {
-        !self.download.repo.trim().is_empty() && !self.download.asset_glob.trim().is_empty()
+        !self.download.repo.trim().is_empty() && !self.download.effective_asset_glob().is_empty()
     }
 
     /// True when the build has manual-install guidance or an installer command
@@ -308,6 +342,10 @@ pub struct DownloadSpec {
     pub asset_glob: String,
     /// Optional Windows-specific asset glob; falls back to `asset_glob`.
     pub win_asset_glob: String,
+    /// Optional base release repository extracted first before overlaying
+    /// `repo` (for forks like `vodka-rdna` that ship without base shaders).
+    pub base_repo: String,
+    pub base_asset_glob: String,
     /// Optional Gitea/GitHub contents API URL for `linux/` wrapper scripts when
     /// a release archive omits `linux/run.sh` (e.g. archived Windows builds).
     pub linux_wrapper_url: String,
@@ -451,9 +489,6 @@ pub fn load_registry(default_json: &str, overlay_path: &Path) -> RegistryLoad {
             entry["id"] = Value::String(id.clone());
             match serde_json::from_value::<Build>(entry) {
                 Ok(mut build) => {
-                    if cfg!(windows) && build.id == "pengvin" {
-                        continue;
-                    }
                     if build.name.trim().is_empty() {
                         build.name = id.clone();
                     }
@@ -506,27 +541,36 @@ pub fn game_folder(game_path: &str) -> PathBuf {
     }
 }
 
-/// The program a launch starts: run.sh for wrapper builds, the first token of
-/// the native command template for native builds.
-pub fn build_program(build: &Build, values: &BuildValues) -> PathBuf {
+pub fn build_program_for_os(build: &Build, values: &BuildValues, on_windows: bool) -> PathBuf {
     if build.is_native() {
         if let Some(first) = split_args(&build.command).first() {
             return expand(first);
         }
     }
-    #[cfg(windows)]
-    {
+    if on_windows {
         let exe = if build.exe_hint.trim().is_empty() {
             "larp.exe"
         } else {
             build.exe_hint.trim()
         };
-        return build_path(build, values).join(exe);
+        let root = build_path(build, values);
+        let direct = root.join(exe);
+        if direct.is_file() || exe.contains(['/', '\\']) {
+            return direct;
+        }
+        let in_bin = root.join("bin").join(exe);
+        if in_bin.is_file() {
+            return in_bin;
+        }
+        return direct;
     }
-    #[cfg(unix)]
-    {
-        build_linux_dir(build, values).join("run.sh")
-    }
+    build_linux_dir(build, values).join("run.sh")
+}
+
+/// The program a launch starts: run.sh for wrapper builds on Linux, the target
+/// .exe on Windows, or the first token of the native command template.
+pub fn build_program(build: &Build, values: &BuildValues) -> PathBuf {
+    build_program_for_os(build, values, cfg!(windows))
 }
 
 pub fn build_missing(build: &Build, values: &BuildValues) -> bool {
@@ -542,10 +586,20 @@ pub fn build_version(build: &Build, values: &BuildValues) -> String {
     if spec.file.trim().is_empty() {
         return String::new();
     }
-    let path = build_path(build, values).join(spec.file.trim());
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(_) => return String::new(),
+    let root = build_path(build, values);
+    let mut text = None;
+    for candidate in spec.file.split('|') {
+        let rel = candidate.trim();
+        if rel.is_empty() {
+            continue;
+        }
+        if let Ok(contents) = std::fs::read_to_string(root.join(rel)) {
+            text = Some(contents);
+            break;
+        }
+    }
+    let Some(text) = text else {
+        return String::new();
     };
     if !spec.regex.trim().is_empty() {
         if let Ok(regex) = regex::Regex::new(&spec.regex) {
@@ -604,7 +658,7 @@ fn expand_if_path(value: &str) -> String {
     }
 }
 
-/// The environment the wrapper needs, independent of the caller's shell.
+/// The environment the wrapper or native binary needs, independent of the caller's shell.
 pub fn build_environment(
     build: &Build,
     values: &BuildValues,
@@ -613,6 +667,29 @@ pub fn build_environment(
     proton: &str,
     saves_dir: &Path,
     log_path: &Path,
+) -> BTreeMap<String, String> {
+    build_environment_for_os(
+        build,
+        values,
+        game_path,
+        prefix,
+        proton,
+        saves_dir,
+        log_path,
+        cfg!(windows),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_environment_for_os(
+    build: &Build,
+    values: &BuildValues,
+    game_path: &str,
+    prefix: &str,
+    proton: &str,
+    saves_dir: &Path,
+    log_path: &Path,
+    on_windows: bool,
 ) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = BTreeMap::new();
 
@@ -645,10 +722,14 @@ pub fn build_environment(
         env.insert(key, text);
     }
 
+    let saves_str = saves_dir.to_string_lossy().into_owned();
     env.insert(
         format!("{}_LINUX_DATA", build.env_prefix()),
-        saves_dir.to_string_lossy().into_owned(),
+        saves_str.clone(),
     );
+    if on_windows {
+        env.insert(format!("{}_DATA_DIR", build.env_prefix()), saves_str);
+    }
     env.insert(
         format!("{}_GAME_EXE", build.env_prefix()),
         game_path.to_string(),
@@ -684,43 +765,39 @@ pub fn build_environment(
         env.insert(key, value);
     }
 
-    // VODKA-family builds keep optional runtimes in folders beside the exe.
-    // Expose them when present so DLSS, Streamline, XeSS and MFG load without
-    // hand-editing paths; an explicit non-empty value always wins.
+    // Builds keep optional runtimes either beside the root exe (VODKA, Kovak)
+    // or under `bin/` (LARP, LARP-AMD, LarpMoreBetter). Expose them when
+    // present so DLSS, Streamline, XeSS, FSR and MFG load automatically; an
+    // explicit non-empty value always wins.
     let runtime_root = build_path(build, values);
     if !runtime_root.as_os_str().is_empty() {
-        for (var, subdir, marker, points_to_file) in [
-            (
-                "LARP_FSR_PATH",
-                "fsr",
-                "amd_fidelityfx_loader_dx12.dll",
-                false,
-            ),
-            ("LARP_DLSS_PATH", "dlss", "nvngx_dlss.dll", false),
-            (
-                "LARP_STREAMLINE_DIR",
-                "streamline",
-                "sl.interposer.dll",
-                false,
-            ),
-            ("LARP_XESS_PATH", "xess", "libxess.dll", false),
-            ("LARP_MFG_UNLOCKER", "mfg", "MFGUnlocker.dll", true),
+        let pfx = build.env_prefix();
+        for (suffix, subdir, marker, points_to_file) in [
+            ("FSR_PATH", "fsr", "amd_fidelityfx_loader_dx12.dll", false),
+            ("DLSS_PATH", "dlss", "nvngx_dlss.dll", false),
+            ("STREAMLINE_DIR", "streamline", "sl.interposer.dll", false),
+            ("XESS_PATH", "xess", "libxess.dll", false),
+            ("MFG_UNLOCKER", "mfg", "MFGUnlocker.dll", true),
         ] {
+            let var = format!("{pfx}_{suffix}");
             let has_value = env
-                .get(var)
+                .get(&var)
                 .map(|value| !value.trim().is_empty())
                 .unwrap_or(false);
             if has_value {
                 continue;
             }
-            let folder = runtime_root.join(subdir);
-            if folder.join(marker).is_file() {
-                let target = if points_to_file {
-                    folder.join(marker)
-                } else {
-                    folder
-                };
-                env.insert(var.to_string(), target.to_string_lossy().into_owned());
+            for candidate_root in [&runtime_root, &runtime_root.join("bin")] {
+                let folder = candidate_root.join(subdir);
+                if folder.join(marker).is_file() {
+                    let target = if points_to_file {
+                        folder.join(marker)
+                    } else {
+                        folder
+                    };
+                    env.insert(var, target.to_string_lossy().into_owned());
+                    break;
+                }
             }
         }
     }
@@ -802,6 +879,29 @@ fn native_command(build: &Build, game_path: &str, saves_dir: &str, dry: bool) ->
     cmd
 }
 
+fn resolve_windows_game_exe(game_path: &str) -> String {
+    let trimmed = game_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let path = expand(trimmed);
+    let is_exe = path.is_file()
+        || path
+            .extension()
+            .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+    if is_exe {
+        return path.to_string_lossy().into_owned();
+    }
+    let nested = path.join("game").join("game_scarlett_master.exe");
+    if nested.is_file() {
+        return nested.to_string_lossy().into_owned();
+    }
+    path.join("game_scarlett_master.exe")
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn build_command_mode(
     build: &Build,
     values: &BuildValues,
@@ -810,17 +910,42 @@ fn build_command_mode(
     saves_dir: &str,
     dry: bool,
 ) -> Vec<String> {
+    build_command_for_os(
+        build,
+        values,
+        game_path,
+        extra_args,
+        saves_dir,
+        dry,
+        cfg!(windows),
+    )
+}
+
+pub fn build_command_for_os(
+    build: &Build,
+    values: &BuildValues,
+    game_path: &str,
+    extra_args: &str,
+    saves_dir: &str,
+    dry: bool,
+    on_windows: bool,
+) -> Vec<String> {
     let native = build.is_native();
     let mut cmd = if native {
         native_command(build, game_path, saves_dir, dry)
-    } else if cfg!(windows) {
+    } else if on_windows {
+        // Direct Windows CLI contract shared by larp.exe, vodka.exe and kovak.exe:
+        // `<exe> run <game_exe> [--execute] [--console ...] [-- <title_args>]`
+        // Omitting `--execute` performs the dry-run import-binding check.
         let mut command = vec![
-            build_program(build, values).to_string_lossy().into_owned(),
-            "--execute".to_string(),
-            game_path.to_string(),
+            build_program_for_os(build, values, true)
+                .to_string_lossy()
+                .into_owned(),
+            "run".to_string(),
+            resolve_windows_game_exe(game_path),
         ];
-        if dry {
-            command.push("--dry-run".to_string());
+        if !dry {
+            command.push("--execute".to_string());
         }
         command
     } else {
@@ -837,6 +962,7 @@ fn build_command_mode(
         }
         command
     };
+    let after_base = if native { 1 } else { cmd.len() };
 
     if native {
         for option in &build.options {
@@ -896,7 +1022,6 @@ fn build_command_mode(
         }
     }
     if !title_args.is_empty() {
-        let after_base = if native { 1 } else { 3 };
         if !cmd[after_base..].iter().any(|arg| arg == "--") {
             cmd.push("--".to_string());
         }
