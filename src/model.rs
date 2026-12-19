@@ -554,7 +554,10 @@ pub fn build_program_for_os(build: &Build, values: &BuildValues, on_windows: boo
             build.exe_hint.trim()
         };
         let root = build_path(build, values);
-        let direct = root.join(exe);
+        let direct = exe
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty())
+            .fold(root.clone(), |acc, part| acc.join(part));
         if direct.is_file() || exe.contains(['/', '\\']) {
             return direct;
         }
