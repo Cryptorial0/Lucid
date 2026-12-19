@@ -260,12 +260,26 @@ impl Core {
 
     pub fn command(&self, build: &Build) -> Vec<String> {
         let values = self.values(&build.id);
-        model::build_command(build, &values, &self.settings.game_path, &values.extra_args)
+        let saves = self.saves_dir().to_string_lossy().into_owned();
+        model::build_command_with_saves(
+            build,
+            &values,
+            &self.settings.game_path,
+            &values.extra_args,
+            &saves,
+        )
     }
 
     pub fn dry_command(&self, build: &Build) -> Vec<String> {
         let values = self.values(&build.id);
-        model::build_dry_command(build, &values, &self.settings.game_path, &values.extra_args)
+        let saves = self.saves_dir().to_string_lossy().into_owned();
+        model::build_dry_command_with_saves(
+            build,
+            &values,
+            &self.settings.game_path,
+            &values.extra_args,
+            &saves,
+        )
     }
 
     pub fn environment(&self, build: &Build) -> BTreeMap<String, String> {

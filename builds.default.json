@@ -161,7 +161,7 @@
       "exe_hint": "",
       "portwatch": "pengvin",
       "prefix_default": "",
-      "command": "~/.local/share/PengVIn/current/pengvin run {dry_run} --game {game}",
+      "command": "~/.local/share/PengVIn/current/pengvin run {dry_run} --game {game} --set paths.saves={saves_dir}",
       "env": {},
       "options": [
         {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},

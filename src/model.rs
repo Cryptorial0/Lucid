@@ -657,27 +657,49 @@ pub fn build_environment(
     env
 }
 
+#[cfg(test)]
 pub fn build_command(
     build: &Build,
     values: &BuildValues,
     game_path: &str,
     extra_args: &str,
 ) -> Vec<String> {
-    build_command_mode(build, values, game_path, extra_args, false)
+    build_command_mode(build, values, game_path, extra_args, "", false)
+}
+
+pub fn build_command_with_saves(
+    build: &Build,
+    values: &BuildValues,
+    game_path: &str,
+    extra_args: &str,
+    saves_dir: &str,
+) -> Vec<String> {
+    build_command_mode(build, values, game_path, extra_args, saves_dir, false)
 }
 
 /// Command used by the Dry run action. Wrapper builds receive `--dry-run`
 /// after run.sh; native builds substitute `{dry_run}` in their template.
+#[cfg(test)]
 pub fn build_dry_command(
     build: &Build,
     values: &BuildValues,
     game_path: &str,
     extra_args: &str,
 ) -> Vec<String> {
-    build_command_mode(build, values, game_path, extra_args, true)
+    build_command_mode(build, values, game_path, extra_args, "", true)
 }
 
-fn native_command(build: &Build, game_path: &str, dry: bool) -> Vec<String> {
+pub fn build_dry_command_with_saves(
+    build: &Build,
+    values: &BuildValues,
+    game_path: &str,
+    extra_args: &str,
+    saves_dir: &str,
+) -> Vec<String> {
+    build_command_mode(build, values, game_path, extra_args, saves_dir, true)
+}
+
+fn native_command(build: &Build, game_path: &str, saves_dir: &str, dry: bool) -> Vec<String> {
     let game_exe = expand(game_path).to_string_lossy().into_owned();
     let game_dir = game_folder(game_path).to_string_lossy().into_owned();
     let mut had_dry = false;
@@ -694,7 +716,8 @@ fn native_command(build: &Build, game_path: &str, dry: bool) -> Vec<String> {
         let replaced = token
             .replace("{game_exe}", &game_exe)
             .replace("{game_dir}", &game_dir)
-            .replace("{game}", &game_dir);
+            .replace("{game}", &game_dir)
+            .replace("{saves_dir}", saves_dir);
         if index == 0 {
             cmd.push(expand(&replaced).to_string_lossy().into_owned());
         } else {
@@ -712,11 +735,12 @@ fn build_command_mode(
     values: &BuildValues,
     game_path: &str,
     extra_args: &str,
+    saves_dir: &str,
     dry: bool,
 ) -> Vec<String> {
     let native = build.is_native();
     let mut cmd = if native {
-        native_command(build, game_path, dry)
+        native_command(build, game_path, saves_dir, dry)
     } else {
         let mut command = vec![
             build_linux_dir(build, values)
