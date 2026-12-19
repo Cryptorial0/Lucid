@@ -1028,9 +1028,13 @@ fn core_builds_environment_for_each_build() {
         let prefix = build.env_prefix();
         assert_eq!(
             env[&format!("{prefix}_LINUX_DATA")],
-            temp.path.join("data/saves").to_string_lossy()
+            temp.path.join("data").join("saves").to_string_lossy()
         );
-        assert!(env[&format!("{prefix}_LINUX_LOG")].ends_with(&format!("logs/{}.log", build.id)));
+        let expected_log = std::path::Path::new("logs")
+            .join(format!("{}.log", build.id))
+            .to_string_lossy()
+            .into_owned();
+        assert!(env[&format!("{prefix}_LINUX_LOG")].ends_with(&expected_log));
         assert!(env.contains_key(&format!("{prefix}_GAME_EXE")));
     }
 }
@@ -1055,7 +1059,7 @@ fn kovak_uses_kovak_environment() {
     let env = core.environment(kovak);
     assert_eq!(
         env["KOVAK_LINUX_DATA"],
-        temp.path.join("data/saves").to_string_lossy()
+        temp.path.join("data").join("saves").to_string_lossy()
     );
     assert!(env.contains_key("KOVAK_GAME_EXE"));
     assert!(!env.contains_key("LARP_LINUX_DATA"));

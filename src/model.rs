@@ -451,6 +451,9 @@ pub fn load_registry(default_json: &str, overlay_path: &Path) -> RegistryLoad {
             entry["id"] = Value::String(id.clone());
             match serde_json::from_value::<Build>(entry) {
                 Ok(mut build) => {
+                    if cfg!(windows) && build.id == "pengvin" {
+                        continue;
+                    }
                     if build.name.trim().is_empty() {
                         build.name = id.clone();
                     }
