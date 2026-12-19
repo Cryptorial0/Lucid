@@ -18,22 +18,39 @@ use std::time::Duration;
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
+const OP_CLOSE: u32 = 2;
 
 pub fn spawn(
     client_id: String,
     details: String,
     state_text: String,
+    activity_pid: u32,
     tx: Sender<Event>,
     ctx: egui::Context,
     stop: Arc<AtomicBool>,
 ) {
-    std::thread::spawn(move || run(client_id, details, state_text, tx, ctx, stop));
+    std::thread::spawn(move || run(client_id, details, state_text, activity_pid, tx, ctx, stop));
+}
+
+fn sleep_interruptible(stop: &AtomicBool, duration: Duration) -> bool {
+    let step = Duration::from_millis(100);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < duration {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let chunk = (duration - elapsed).min(step);
+        std::thread::sleep(chunk);
+        elapsed += chunk;
+    }
+    !stop.load(Ordering::Relaxed)
 }
 
 fn run(
     client_id: String,
     details: String,
     state_text: String,
+    activity_pid: u32,
     tx: Sender<Event>,
     ctx: egui::Context,
     stop: Arc<AtomicBool>,
@@ -49,12 +66,20 @@ fn run(
                 ctx.request_repaint();
                 waiting_logged = true;
             }
-            std::thread::sleep(Duration::from_secs(5));
+            if !sleep_interruptible(&stop, Duration::from_secs(5)) {
+                break;
+            }
             continue;
         };
 
-        match connect_and_set(&socket_path, &client_id, &details, &state_text) {
-            Ok(_stream) => {
+        match connect_and_set(
+            &socket_path,
+            &client_id,
+            &details,
+            &state_text,
+            activity_pid,
+        ) {
+            Ok(mut stream) => {
                 // waiting_logged stays true until a connection is established.
                 let _ = tx.send(Event::Log(format!(
                     "[drpc] Rich Presence active on {}",
@@ -63,8 +88,12 @@ fn run(
                 let _ = tx.send(Event::DrpcActive(true));
                 ctx.request_repaint();
                 while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(100));
                 }
+                clear_and_close(&mut stream, activity_pid);
+                let _ = tx.send(Event::Log(
+                    "[drpc] Rich Presence cleared (game stopped)".to_string(),
+                ));
                 let _ = tx.send(Event::DrpcActive(false));
                 ctx.request_repaint();
                 break;
@@ -74,7 +103,9 @@ fn run(
                 let _ = tx.send(Event::DrpcActive(false));
                 ctx.request_repaint();
                 waiting_logged = true;
-                std::thread::sleep(Duration::from_secs(10));
+                if !sleep_interruptible(&stop, Duration::from_secs(10)) {
+                    break;
+                }
             }
         }
     }
@@ -185,11 +216,12 @@ fn open_ipc(socket: &PathBuf) -> Result<IpcStream, String> {
         .map_err(|err| format!("connect {}: {err}", socket.display()))
 }
 
-fn connect_and_set(
+pub(crate) fn connect_and_set(
     socket: &PathBuf,
     client_id: &str,
     details: &str,
     state_text: &str,
+    activity_pid: u32,
 ) -> Result<IpcStream, String> {
     let mut stream = open_ipc(socket)?;
 
@@ -212,13 +244,13 @@ fn connect_and_set(
     if !state_text.trim().is_empty() {
         activity["state"] = Value::String(state_text.to_string());
     }
-    let nonce = format!("{}-{}", std::process::id(), util::now_nanos());
+    let nonce = format!("{}-{}", activity_pid, util::now_nanos());
     send_frame(
         &mut stream,
         OP_FRAME,
         &json!({
             "cmd": "SET_ACTIVITY",
-            "args": {"pid": std::process::id(), "activity": activity},
+            "args": {"pid": activity_pid, "activity": activity},
             "nonce": nonce,
         }),
     )?;
@@ -231,4 +263,18 @@ fn connect_and_set(
         return Err(format!("Discord rejected the activity: {detail}"));
     }
     Ok(stream)
+}
+
+pub(crate) fn clear_and_close(stream: &mut IpcStream, activity_pid: u32) {
+    let nonce = format!("clear-{}-{}", activity_pid, util::now_nanos());
+    let _ = send_frame(
+        stream,
+        OP_FRAME,
+        &json!({
+            "cmd": "SET_ACTIVITY",
+            "args": {"pid": activity_pid, "activity": null},
+            "nonce": nonce,
+        }),
+    );
+    let _ = send_frame(stream, OP_CLOSE, &json!({}));
 }

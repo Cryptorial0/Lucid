@@ -1811,3 +1811,75 @@ fn pengvin_auto_install_and_spawn_process() {
     assert_eq!(finished_code, Some(0));
     assert!(pid.lock().unwrap().is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn drpc_sets_and_clears_activity_over_ipc() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let ctx = egui::Context::default();
+    let state = ui::UiState::new(&ctx);
+    assert!(!state.game_running);
+    assert!(!state.drpc_active);
+
+    let sock_path = std::path::PathBuf::from(format!(
+        "/tmp/lucid-drpc-{}-{}.sock",
+        std::process::id(),
+        util::now_nanos()
+    ));
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let read_frame = |conn: &mut std::os::unix::net::UnixStream| -> (u32, Value) {
+            let mut hdr = [0u8; 8];
+            conn.read_exact(&mut hdr).unwrap();
+            let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body).unwrap();
+            (op, serde_json::from_slice(&body).unwrap())
+        };
+        let write_frame = |conn: &mut std::os::unix::net::UnixStream, op: u32, val: &Value| {
+            let body = serde_json::to_vec(val).unwrap();
+            conn.write_all(&op.to_le_bytes()).unwrap();
+            conn.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
+            conn.write_all(&body).unwrap();
+        };
+
+        let (op0, hs) = read_frame(&mut conn);
+        assert_eq!(op0, 0);
+        assert_eq!(hs["client_id"], "12345");
+        write_frame(&mut conn, 1, &json!({"cmd": "DISPATCH", "evt": "READY"}));
+
+        let (op1, set_act) = read_frame(&mut conn);
+        assert_eq!(op1, 1);
+        assert_eq!(set_act["cmd"], "SET_ACTIVITY");
+        assert_eq!(set_act["args"]["pid"], 4242);
+        assert_eq!(
+            set_act["args"]["activity"]["details"],
+            "Grand Theft Auto VI"
+        );
+        assert_eq!(set_act["args"]["activity"]["state"], "PengVIn");
+        write_frame(&mut conn, 1, &json!({"cmd": "SET_ACTIVITY", "data": {}}));
+
+        let (op2, clear_act) = read_frame(&mut conn);
+        assert_eq!(op2, 1);
+        assert_eq!(clear_act["cmd"], "SET_ACTIVITY");
+        assert_eq!(clear_act["args"]["pid"], 4242);
+        assert!(clear_act["args"]["activity"].is_null());
+
+        let (op3, _) = read_frame(&mut conn);
+        assert_eq!(op3, 2);
+    });
+
+    let mut stream =
+        crate::drpc::connect_and_set(&sock_path, "12345", "Grand Theft Auto VI", "PengVIn", 4242)
+            .unwrap();
+    crate::drpc::clear_and_close(&mut stream, 4242);
+    drop(stream);
+    server.join().unwrap();
+    let _ = fs::remove_file(&sock_path);
+}

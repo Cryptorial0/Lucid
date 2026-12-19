@@ -442,9 +442,6 @@ impl App {
         app.request_saves_info();
         app.refresh_portwatch(false);
         app.ui.pending_launch = auto_launch || app.core.settings.auto_launch;
-        if app.core.settings.drpc {
-            app.start_drpc();
-        }
         let names: Vec<String> = app
             .core
             .builds
@@ -634,7 +631,7 @@ impl App {
     }
 
     fn start_drpc(&mut self) {
-        if self.ui.drpc_stop.is_some() {
+        if self.ui.drpc_stop.is_some() || !self.ui.game_running {
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -644,12 +641,14 @@ impl App {
             .active_build()
             .map(|build| build.name.clone())
             .unwrap_or_else(|| "GTA VI".to_string());
+        let activity_pid = self.ui.pid.lock().unwrap().unwrap_or_else(std::process::id);
         self.ui
-            .push_log("[drpc] Discord Rich Presence starting".to_string().as_str());
+            .push_log("[drpc] Discord Rich Presence starting for active game");
         drpc::spawn(
             DRPC_CLIENT_ID.to_string(),
             "Grand Theft Auto VI".to_string(),
             build_name,
+            activity_pid,
             self.tx.clone(),
             self.ctx.clone(),
             stop,
@@ -672,10 +671,15 @@ impl App {
                     self.ui.splash_started = None;
                 }
                 Event::RunFinished(code) => {
+                    let was_game = self.ui.game_running;
                     self.ui.running = false;
+                    self.ui.game_running = false;
                     self.ui.splash = false;
                     self.ui.splash_started = None;
                     *self.ui.pid.lock().unwrap() = None;
+                    if was_game {
+                        self.stop_drpc();
+                    }
                     self.ui.status = match code {
                         Some(0) => "Exited with code 0".to_string(),
                         Some(code) => {
@@ -1082,7 +1086,9 @@ impl App {
                 self.core.settings.drpc = enabled;
                 let _ = self.core.save_settings();
                 if enabled {
-                    self.start_drpc();
+                    if self.ui.game_running {
+                        self.start_drpc();
+                    }
                 } else {
                     self.stop_drpc();
                 }
@@ -1190,6 +1196,7 @@ impl App {
             format!("Launching {}", build.name)
         };
         self.ui.running = true;
+        self.ui.game_running = !dry;
         if !dry {
             self.ui.splash = true;
             self.ui.splash_started = Some(Instant::now());
@@ -1203,9 +1210,12 @@ impl App {
             self.ui.pid.clone(),
         ) {
             self.ui.running = false;
+            self.ui.game_running = false;
             self.ui.splash = false;
             self.ui.splash_started = None;
             self.show_alert("Launch failed", err);
+        } else if !dry && self.core.settings.drpc {
+            self.start_drpc();
         }
         self.ui.saves_info_pending = false;
         self.request_saves_info();

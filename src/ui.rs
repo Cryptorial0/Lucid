@@ -190,6 +190,7 @@ pub struct UiState {
     pub log: String,
     pub status: String,
     pub running: bool,
+    pub game_running: bool,
     pub splash: bool,
     pub splash_started: Option<Instant>,
     pub pid: Arc<Mutex<Option<u32>>>,
@@ -242,6 +243,7 @@ impl UiState {
             log: String::new(),
             status: "Ready".to_string(),
             running: false,
+            game_running: false,
             splash: false,
             splash_started: None,
             pid: Arc::new(Mutex::new(None)),
@@ -2754,6 +2756,11 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     {
         state.actions.push(Action::DrpcToggled(drpc));
     }
+    ui.label(
+        RichText::new("Active only while the game is running.")
+            .size(11.5)
+            .color(MUTED),
+    );
     ui.add_space(14.0);
     hairline(ui);
     ui.add_space(14.0);
