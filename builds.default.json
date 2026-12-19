@@ -162,6 +162,8 @@
         {"key": "display.upscaler_quality", "label": "Upscaler mode", "type": "cli-set", "values": ["", "native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"], "value_labels": {"ultra_quality": "ultra quality", "ultra_performance": "ultra performance"}, "default": ""},
         {"key": "run.precompile", "label": "Shader precompile", "type": "cli-set", "values": ["", "all", "first", "off"], "default": ""}
       ],
+      "install_url": "https://radicle.network/nodes/iris.radicle.network/rad%3Az2K8fticzSEZb5PF9YDFk2GHY3V3b",
+      "install_hint": "PengVIn is distributed on Radicle. Open the project page, clone it, and place the `pengvin` binary at ~/.local/share/PengVIn/current/pengvin (or set the command path in builds.json).",
       "update": {},
       "version": {"file": "", "regex": ""}
     }

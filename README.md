@@ -6,8 +6,9 @@ later. Settings, options, update sources and preserved files live in the build
 registry, so a new build is a JSON entry, not a code change.
 
 Save files live in one directory shared by every build, with a timestamped
-backup taken before each launch. A PortWatch VI tab tracks community mods, the
-leaked exe status and takedown notices.
+backup taken before each launch. A PortWatch VI tab tracks the community build
+board (progress, FPS, testers and takedowns) and a Mods tab installs community
+mods.
 
 ## Layout
 
@@ -57,7 +58,8 @@ That downloads the newest `lucid-linux-x86_64` release asset from
 `~/.local/share/applications/lucid.desktop`, and seeds settings. It does not
 download any game layer. Entries in the registry that carry a `download`
 source appear as not installed until you open them and confirm the Download
-prompt; runtimes installed separately (PengVIn) show a missing-command note.
+prompt; PengVIn, which has no GitHub release, shows an install prompt with a
+link to its project page instead.
 
 From a checkout, the same script builds with cargo instead:
 
@@ -131,6 +133,7 @@ binary. Fields per build:
 | `version` | `file` plus `regex` used to show the installed version |
 | `download` | fresh-install source: `repo` and `asset_glob` for a missing build |
 | `update` | `repo` (GitHub slug or release host URL), `asset_glob`, `preserve` globs, `clear_cache` folders |
+| `install_url` | optional project page opened for builds with no downloadable release (PengVIn), with `install_hint` text |
 
 Overrides and new builds go in `~/.config/vi-launcher/builds.json`:
 
@@ -162,6 +165,22 @@ Overrides and new builds go in `~/.config/vi-launcher/builds.json`:
 The `Add Build...` button does the same thing for a fork that uses `larp.exe`
 or `vodka.exe`: it picks the matching schema, asks for a display name and
 writes the overlay entry.
+
+## Settings
+
+The Settings page (bottom of the rail) holds everything shared across builds,
+so a new Linux tester sets it once and then just presses Play:
+
+- Game: the game folder or `game_scarlett_master.exe`. One value used by every
+  build, with Exe and Folder pickers.
+- Saves: the shared save folder path plus backup retention and
+  backup-before-launch.
+- Startup: the default build Lucid opens on, and a launch-on-open toggle.
+- Builds: per-build checkboxes to hide a build from the rail.
+- Overlay (MangoHud), Discord Rich Presence and the Lucid self-update check.
+
+Per-build settings stay on the Overview and Options tabs: runner, Proton,
+prefix and the graphics/layer options are different for every build.
 
 ## Saves and backups
 
@@ -234,6 +253,10 @@ cached copy.
 
 - The strip under the tabs shows the leaked exe status, the latest PortWatch
   headline, and any takedown or DMCA entry that names the selected build.
+- The Tracker tab renders the PortWatch VI ranked board: every tracked effort
+  with its repo, tier, GPU targets, approach, a milestone bar (loads, boots,
+  menu, world), FPS, testers and a summary. Builds in your launcher are
+  highlighted and there is an In launcher filter plus a search box.
 - The Mods tab lists the catalogue for the selected build's PortWatch id.
   Defaults in the registry are `cnf` for LARP (LarpCity), `larp-amd` for
   LARP-AMD and `vodka` for VODKA; Kovak has no PortWatch build id. Use

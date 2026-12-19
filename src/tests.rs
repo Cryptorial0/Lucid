@@ -1019,6 +1019,58 @@ fn ui_mods_tab_renders() {
 }
 
 #[test]
+fn ui_tracker_tab_renders() {
+    let temp = temp("ui-tracker");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    core.settings.current_build = "vodka".to_string();
+    let snapshot = crate::portwatch::parse_snapshot(
+        r#"{"updated": "2026-12-17T10:25:36Z", "testers": 218, "mods": []}"#,
+        r#"{"updated": "2026-12-17T09:17:29Z", "exe": {"status": "released", "releasedAt": "2026-11-23T14:36:00Z"},
+            "news": [], "nukedBuilds": [], "dmca": [],
+            "efforts": [
+                {"id": "vodka", "name": "vodka", "repo": "skuza-oss/vodka", "branch": "main",
+                 "tier": "tracked", "gpu": ["NVIDIA", "AMD"], "approach": "Compatibility layer",
+                 "target": "GTA VI only", "summary": "Open source compatibility layer.",
+                 "highlights": [], "blockers": [],
+                 "gta": {"loads": 1, "boots": 1, "menu": 1, "world": 1, "playable": 1, "fps": 29},
+                 "stats": {"stars": 13000, "forks": 100, "openIssues": 5}},
+                {"id": "pengvin", "name": "PengVIn", "repo": null, "branch": "main",
+                 "tier": "tracked", "gpu": [], "approach": "Native", "target": "GTA VI only",
+                 "summary": "Native Linux runtime.", "highlights": [], "blockers": [],
+                 "gta": {"loads": 1, "boots": 1, "menu": 1, "world": 1, "playable": 1, "fps": 34},
+                 "stats": {"stars": 0, "forks": 0, "openIssues": 0}}
+            ]}"#,
+        r#"{"updated": "2026-12-17T10:00:00Z", "builds": {
+            "vodka": {"name": "vodka", "status": "testing", "testers": 753, "fpsRange": [28.1, 29.6]},
+            "pengvin": {"name": "PengVIn", "status": "testing", "testers": 91, "fpsRange": [31.9, 36.2]}
+        }}"#,
+        util::now_epoch(),
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    let mut state = ui::UiState::new(&ctx);
+    state.portwatch = Some(snapshot);
+    state.tab = ui::Tab::Tracker;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1100.0, 860.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+
+    state.tracker_mine_only = true;
+    state.tracker_query = "vodka".to_string();
+    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+}
+
+#[test]
 fn prune_with_fewer_backups_than_keep_does_not_panic() {
     let temp = temp("prune-few");
     let saves = temp.path.join("saves");

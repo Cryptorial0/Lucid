@@ -148,6 +148,85 @@ pub struct Tracker {
     pub nuked: Vec<NukedBuild>,
     #[serde(deserialize_with = "null_as_default")]
     pub dmca: Vec<DmcaNotice>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub efforts: Vec<Effort>,
+}
+
+/// One tracked effort on the PortWatch VI ranked board.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Effort {
+    pub id: String,
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub repo: Option<String>,
+    pub branch: String,
+    pub tier: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub gpu: Vec<String>,
+    pub approach: String,
+    pub target: String,
+    pub summary: String,
+    pub highlights: Vec<String>,
+    pub blockers: Vec<String>,
+    pub gta: GtaProgress,
+    pub stats: EffortStats,
+}
+
+/// Per-effort progress milestones and numbers from the tracker board.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GtaProgress {
+    pub loads: f64,
+    pub boots: f64,
+    pub menu: f64,
+    pub world: f64,
+    pub playable: f64,
+    pub story: f64,
+    pub render: f64,
+    pub fps: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffortStats {
+    pub stars: u64,
+    pub forks: u64,
+    #[serde(rename = "openIssues")]
+    pub open_issues: u64,
+    #[serde(rename = "createdAt")]
+    pub created_at: Option<String>,
+    #[serde(rename = "pushedAt")]
+    pub pushed_at: Option<String>,
+    pub archived: bool,
+}
+
+impl Effort {
+    /// `owner/repo` when the repo field looks like a GitHub slug.
+    pub fn repo_url(&self) -> Option<String> {
+        let repo = self.repo.as_deref().unwrap_or("").trim();
+        if repo.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = repo.split('/').collect();
+        if parts.len() == 2 && !parts[0].contains('.') && !parts[0].contains(':') {
+            Some(format!("https://github.com/{repo}"))
+        } else if repo.starts_with("http://") || repo.starts_with("https://") {
+            Some(repo.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+impl Snapshot {
+    pub fn effort(&self, id: &str) -> Option<&Effort> {
+        self.tracker.efforts.iter().find(|effort| effort.id == id)
+    }
+
+    pub fn build_stats(&self, id: &str) -> Option<&BuildStats> {
+        self.community.builds.get(id)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1018,6 +1097,55 @@ mod tests {
         assert_eq!(stats.vendor_fps("AMD"), Some(30.3));
         assert_eq!(stats.os_fps("Linux"), Some(30.4));
         assert_eq!(stats.fps_range.as_ref().unwrap()[0], 28.1);
+    }
+
+    #[test]
+    fn efforts_parse_and_join_community() {
+        let mods = r#"{"updated": "", "testers": 0, "mods": []}"#;
+        let tracker = r#"{
+            "updated": "2026-12-17T09:00:00Z",
+            "exe": {"status": "released"},
+            "news": [],
+            "nukedBuilds": [],
+            "dmca": [],
+            "efforts": [
+                {
+                    "id": "kelvaroq",
+                    "name": "Kelvaroq",
+                    "repo": "fablinoo/kelvaroq",
+                    "branch": "main",
+                    "tier": "tracked",
+                    "gpu": ["NVIDIA"],
+                    "approach": "Compatibility layer",
+                    "target": "GTA VI only",
+                    "summary": "Public Rust runtime.",
+                    "highlights": [],
+                    "blockers": [],
+                    "gta": {"loads": 1, "boots": 1, "menu": 1, "world": 1, "playable": 1, "story": 0.25, "render": 0.25, "fps": 10, "stability": 0.8},
+                    "stats": {"stars": 183, "forks": 19, "openIssues": 5, "pushedAt": "2026-12-16T15:58:21Z", "archived": false}
+                }
+            ]
+        }"#;
+        let community = r#"{
+            "updated": "",
+            "builds": {"kelvaroq": {"name": "Kelvaroq", "status": "testing", "testers": 55, "fpsRange": [20.2, 23.4]}}
+        }"#;
+        let snapshot = parse_snapshot(mods, tracker, community, 100).unwrap();
+        assert_eq!(snapshot.tracker.efforts.len(), 1);
+        let effort = snapshot.effort("kelvaroq").unwrap();
+        assert_eq!(effort.name, "Kelvaroq");
+        assert_eq!(effort.repo.as_deref(), Some("fablinoo/kelvaroq"));
+        assert_eq!(
+            effort.repo_url().as_deref(),
+            Some("https://github.com/fablinoo/kelvaroq")
+        );
+        assert_eq!(effort.stats.stars, 183);
+        assert_eq!(effort.gta.fps, 10.0);
+        let stats = snapshot.build_stats("kelvaroq").unwrap();
+        assert_eq!(stats.status, "testing");
+        assert_eq!(stats.testers, 55);
+        assert!(snapshot.effort("nope").is_none());
+        assert!(snapshot.build_stats("nope").is_none());
     }
 
     #[test]

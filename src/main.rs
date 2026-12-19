@@ -409,7 +409,7 @@ impl App {
         app.refresh_meta();
         app.request_saves_info();
         app.refresh_portwatch(false);
-        app.ui.pending_launch = auto_launch;
+        app.ui.pending_launch = auto_launch || app.core.settings.auto_launch;
         if app.core.settings.drpc {
             app.start_drpc();
         }
@@ -971,11 +971,6 @@ impl App {
                 name,
                 template,
             } => self.add_build_confirm(path, name, template),
-            Action::SaveDirty => {
-                let _ = self.core.save_settings();
-                self.ui.saves_info_pending = false;
-                self.request_saves_info();
-            }
             Action::OpenUrl(url) => {
                 if let Err(err) = util::open_path(Path::new(&url)) {
                     self.show_alert("Cannot open link", err);
@@ -1011,6 +1006,10 @@ impl App {
         if !program.is_file() {
             if build.download_available() {
                 self.ui.download_prompt = Some(build.id);
+                return;
+            }
+            if build.install_available() {
+                self.ui.install_prompt = Some(build.id);
                 return;
             }
             let message = if build.is_native() {

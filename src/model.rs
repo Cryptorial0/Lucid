@@ -118,6 +118,11 @@ pub struct Build {
     pub runners: Vec<String>,
     pub download: DownloadSpec,
     pub update: UpdateSpec,
+    /// Optional manual-install help for builds with no downloadable release
+    /// (for example Radicle-hosted native runtimes). `install_url` opens in a
+    /// browser and `install_hint` is shown in the install prompt.
+    pub install_url: String,
+    pub install_hint: String,
     pub version: VersionSpec,
 }
 
@@ -140,6 +145,8 @@ impl Default for Build {
             runners: Vec::new(),
             download: DownloadSpec::default(),
             update: UpdateSpec::default(),
+            install_url: String::new(),
+            install_hint: String::new(),
             version: VersionSpec::default(),
         }
     }
@@ -165,6 +172,12 @@ impl Build {
     /// True when the registry entry has a release source for fresh installs.
     pub fn download_available(&self) -> bool {
         !self.download.repo.trim().is_empty() && !self.download.asset_glob.trim().is_empty()
+    }
+
+    /// True when the build has manual-install guidance instead of a release
+    /// download (native runtimes without a GitHub/Gitea release).
+    pub fn install_available(&self) -> bool {
+        !self.install_url.trim().is_empty()
     }
 }
 
@@ -270,6 +283,7 @@ pub struct Settings {
     pub drpc: bool,
     pub mangohud: bool,
     pub mangohud_config: String,
+    pub auto_launch: bool,
 }
 
 impl Default for Settings {
@@ -290,6 +304,7 @@ impl Default for Settings {
             drpc: false,
             mangohud: true,
             mangohud_config: "fps,frametime".to_string(),
+            auto_launch: false,
         }
     }
 }

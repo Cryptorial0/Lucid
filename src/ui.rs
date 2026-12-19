@@ -55,6 +55,7 @@ pub enum Tab {
     Options,
     Mods,
     Saves,
+    Tracker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +148,6 @@ pub enum Action {
         name: String,
         template: String,
     },
-    SaveDirty,
     OpenUrl(String),
     PortwatchRefresh,
     InstallMod {
@@ -184,6 +184,7 @@ pub struct UiState {
     pub self_updating: bool,
     pub download_prompt: Option<String>,
     pub downloading_build: Option<String>,
+    pub install_prompt: Option<String>,
     pub add_build: Option<AddBuildDraft>,
     pub saves_info: Option<String>,
     pub saves_info_pending: bool,
@@ -201,6 +202,8 @@ pub struct UiState {
     pub mods_query: String,
     pub mods_all_builds: bool,
     pub mods_sort: ModSort,
+    pub tracker_query: String,
+    pub tracker_mine_only: bool,
     pub installing_mod: Option<String>,
     pub install_plan: Option<InstallPlan>,
     pub install_target: String,
@@ -228,6 +231,7 @@ impl UiState {
             self_updating: false,
             download_prompt: None,
             downloading_build: None,
+            install_prompt: None,
             add_build: None,
             saves_info: None,
             saves_info_pending: false,
@@ -245,6 +249,8 @@ impl UiState {
             mods_query: String::new(),
             mods_all_builds: false,
             mods_sort: ModSort::Trending,
+            tracker_query: String::new(),
+            tracker_mine_only: false,
             installing_mod: None,
             install_plan: None,
             install_target: String::new(),
@@ -381,6 +387,7 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
     draw_update(ctx, state);
     draw_self_update(ctx, state);
     draw_download_prompt(ctx, core, state);
+    draw_install_prompt(ctx, core, state);
     draw_restore(ctx, core, state);
     draw_add_build(ctx, state);
     draw_install(ctx, state);
@@ -425,6 +432,14 @@ fn draw_header(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
 fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let current = core.settings.current_build.clone();
     for build in &core.builds {
+        if core
+            .settings
+            .hide_legacy_builds
+            .iter()
+            .any(|id| id == &build.id)
+        {
+            continue;
+        }
         let selected = build.id == current && !state.show_settings;
         let sel_t = animate_bool(
             ui.ctx(),
@@ -569,6 +584,7 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let meta = state.meta.clone();
     let run_missing = meta.as_ref().map(|m| m.run_missing).unwrap_or(false);
     let can_download = build.download_available();
+    let can_install = build.install_available();
     let downloading = state.downloading_build.as_deref() == Some(build.id.as_str());
 
     // Hero: title + metadata on the left, primary actions on the right.
@@ -623,6 +639,22 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                         build_id: build.id.clone(),
                     });
                 }
+            } else if run_missing && can_install {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Install...")
+                                .size(14.0)
+                                .color(Color32::from_rgb(24, 16, 14)),
+                        )
+                        .fill(ACCENT)
+                        .corner_radius(CornerRadius::same(9))
+                        .min_size(egui::vec2(120.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    state.install_prompt = Some(build.id.clone());
+                }
             } else {
                 if ui
                     .add(
@@ -661,7 +693,11 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         if m.run_missing {
             ui.add_space(6.0);
             let message = if m.native {
-                "The runtime command is missing. Install it or fix the command in builds.json."
+                if can_install {
+                    "Not installed. Open the project page to install the runtime, or set the command in builds.json."
+                } else {
+                    "The runtime command is missing. Install it or fix the command in builds.json."
+                }
             } else if can_download {
                 "Not installed. Download the newest release here, or set a folder that already has run.sh."
             } else {
@@ -683,6 +719,7 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             (Tab::Options, "Options"),
             (Tab::Mods, "Mods"),
             (Tab::Saves, "Saves"),
+            (Tab::Tracker, "Tracker"),
         ] {
             let selected = state.tab == tab;
             let sel_t = animate_bool(
@@ -757,6 +794,7 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         Tab::Options => 1.0,
         Tab::Mods => 2.0,
         Tab::Saves => 3.0,
+        Tab::Tracker => 4.0,
     };
     let tab_pos = ui
         .ctx()
@@ -775,6 +813,7 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 Tab::Options => draw_options(ui, core, state, &build),
                 Tab::Mods => draw_mods(ui, core, state, &build),
                 Tab::Saves => draw_saves(ui, core, state),
+                Tab::Tracker => draw_tracker(ui, core, state),
             }
         });
 
@@ -921,6 +960,273 @@ fn draw_portwatch_strip(ui: &mut egui::Ui, state: &mut UiState, pw_id: &str) {
                 });
             }
         });
+}
+
+fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [190.0, 26.0],
+            TextEdit::singleline(&mut state.tracker_query).hint_text("Search builds"),
+        );
+        ui.checkbox(
+            &mut state.tracker_mine_only,
+            RichText::new("In launcher").size(12.5).color(TEXT),
+        );
+        if ui
+            .add_enabled(
+                !state.portwatch_loading,
+                egui::Button::new(
+                    RichText::new(if state.portwatch_loading {
+                        "Refreshing..."
+                    } else {
+                        "Refresh"
+                    })
+                    .size(12.0)
+                    .color(MUTED),
+                ),
+            )
+            .clicked()
+        {
+            state.actions.push(Action::PortwatchRefresh);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Open tracker").size(11.5).color(MUTED))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                state
+                    .actions
+                    .push(Action::OpenUrl(portwatch::SITE_URL.to_string()));
+            }
+        });
+    });
+
+    let Some(snapshot) = state.portwatch.clone() else {
+        ui.add_space(6.0);
+        if state.portwatch_loading {
+            ui.label(
+                RichText::new("Loading the PortWatch tracker...")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        } else if let Some(err) = &state.portwatch_error {
+            ui.label(
+                RichText::new(format!("PortWatch unavailable: {err}"))
+                    .size(12.0)
+                    .color(AMBER),
+            );
+        } else {
+            ui.label(
+                RichText::new("No PortWatch data yet.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        }
+        return;
+    };
+
+    let mine: std::collections::BTreeSet<String> = core
+        .builds
+        .iter()
+        .map(|build| model::portwatch_id(build, &core.values(&build.id)))
+        .filter(|id| !id.is_empty())
+        .collect();
+
+    let query = state.tracker_query.trim().to_lowercase();
+    let efforts: Vec<&portwatch::Effort> = snapshot
+        .tracker
+        .efforts
+        .iter()
+        .filter(|effort| {
+            if state.tracker_mine_only && !mine.contains(effort.id.as_str()) {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {} {} {}",
+                effort.name,
+                effort.id,
+                effort.repo.as_deref().unwrap_or(""),
+                effort.approach,
+                effort.summary
+            )
+            .to_lowercase();
+            query
+                .split_whitespace()
+                .all(|token| haystack.contains(token))
+        })
+        .collect();
+
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(format!(
+            "{} tracked efforts, updated {}",
+            efforts.len(),
+            portwatch::short_date(&snapshot.tracker.updated)
+        ))
+        .size(11.5)
+        .color(MUTED),
+    );
+    ui.add_space(8.0);
+
+    if efforts.is_empty() {
+        ui.label(
+            RichText::new("No efforts match this filter.")
+                .size(12.0)
+                .color(MUTED),
+        );
+        return;
+    }
+
+    for (index, effort) in efforts.iter().enumerate() {
+        let stats = snapshot.build_stats(&effort.id);
+        draw_effort_card(
+            ui,
+            effort,
+            index,
+            mine.contains(effort.id.as_str()),
+            stats,
+            &mut state.actions,
+        );
+        ui.add_space(4.0);
+    }
+}
+
+fn draw_effort_card(
+    ui: &mut egui::Ui,
+    effort: &portwatch::Effort,
+    rank: usize,
+    is_mine: bool,
+    stats: Option<&portwatch::BuildStats>,
+    actions: &mut Vec<Action>,
+) {
+    let repo_url = effort.repo_url();
+    egui::Frame::new()
+        .fill(if is_mine { RAISED } else { SURFACE })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if is_mine { ACCENT } else { HAIRLINE },
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{:02}", rank + 1))
+                        .size(14.0)
+                        .color(if is_mine { ACCENT } else { MUTED }),
+                );
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&effort.name).size(14.0).color(TEXT));
+                        if is_mine {
+                            ui.label(RichText::new("In launcher").size(10.5).color(ACCENT));
+                        }
+                        if !effort.tier.is_empty() {
+                            ui.label(RichText::new(&effort.tier).size(10.5).color(MUTED));
+                        }
+                        if let Some(stats) = stats {
+                            if !stats.status.is_empty() {
+                                let color = match stats.status.as_str() {
+                                    "testing" => ACCENT,
+                                    "retired" => MUTED,
+                                    _ => AMBER,
+                                };
+                                ui.label(RichText::new(&stats.status).size(10.5).color(color));
+                            }
+                        }
+                    });
+                    let mut meta = effort.repo.clone().unwrap_or_default();
+                    if !effort.approach.is_empty() {
+                        if !meta.is_empty() {
+                            meta.push_str(" · ");
+                        }
+                        meta.push_str(&effort.approach);
+                    }
+                    if !effort.gpu.is_empty() {
+                        if !meta.is_empty() {
+                            meta.push_str(" · ");
+                        }
+                        meta.push_str(&effort.gpu.join("/"));
+                    }
+                    if !meta.is_empty() {
+                        ui.label(RichText::new(meta).size(11.0).color(MUTED));
+                    }
+                    ui.horizontal(|ui| {
+                        progress_bar(ui, effort_milestone(&effort.gta), ACCENT);
+                        let mut numbers = String::new();
+                        if effort.gta.fps > 0.0 {
+                            numbers.push_str(&format!("~{:.0} fps", effort.gta.fps));
+                        }
+                        if let Some(stats) = stats {
+                            if let Some(range) = &stats.fps_range {
+                                if range.len() == 2 {
+                                    if !numbers.is_empty() {
+                                        numbers.push_str(" · ");
+                                    }
+                                    numbers
+                                        .push_str(&format!("{:.0}-{:.0} fps", range[0], range[1]));
+                                }
+                            }
+                            if stats.testers > 0 {
+                                if !numbers.is_empty() {
+                                    numbers.push_str(" · ");
+                                }
+                                numbers.push_str(&format!("{} testers", stats.testers));
+                            }
+                        }
+                        if !numbers.is_empty() {
+                            ui.label(RichText::new(numbers).size(11.0).color(MUTED));
+                        }
+                    });
+                    if !effort.summary.is_empty() {
+                        ui.label(
+                            RichText::new(truncate(&effort.summary, 160))
+                                .size(11.5)
+                                .color(MUTED),
+                        );
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(url) = &repo_url {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Repo").size(11.5).color(MUTED))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::OpenUrl(url.clone()));
+                        }
+                    }
+                });
+            });
+        });
+}
+
+fn effort_milestone(g: &portwatch::GtaProgress) -> f32 {
+    let stages = [g.loads, g.boots, g.menu, g.world];
+    let reached: f64 = stages.iter().map(|v| v.clamp(0.0, 1.0)).sum();
+    (reached / stages.len() as f64) as f32
+}
+
+fn progress_bar(ui: &mut egui::Ui, fraction: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(120.0, 6.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(3), RAISED);
+    let fill = rect.shrink2(egui::vec2(1.0, 1.0));
+    let width = (fill.width() * fraction.clamp(0.0, 1.0)).max(0.0);
+    if width > 0.0 {
+        let fill_rect = egui::Rect::from_min_size(fill.min, egui::vec2(width, fill.height()));
+        painter.rect_filled(fill_rect, CornerRadius::same(2), color);
+    }
 }
 
 fn draw_mods(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: &Build) {
@@ -1306,29 +1612,9 @@ fn draw_mod_card(
 
 fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: &Build) {
     let build_id = build.id.clone();
-    let mut game_path = core.settings.game_path.clone();
     let protons = state.protons.clone();
     let meta = state.meta.clone();
     let vals: &mut BuildValues = core.settings.builds.entry(build_id.clone()).or_default();
-
-    group_title(ui, "Game");
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 150.0).max(120.0);
-        ui.add_sized(
-            [width, 26.0],
-            TextEdit::singleline(&mut game_path)
-                .hint_text("game_scarlett_master.exe or its folder"),
-        );
-        if ui.button("Exe...").clicked() {
-            state.actions.push(Action::BrowseGameExe);
-        }
-        if ui.button("Folder...").clicked() {
-            state.actions.push(Action::BrowseGameDir);
-        }
-    });
-    ui.add_space(12.0);
-    hairline(ui);
-    ui.add_space(12.0);
 
     if !build.is_native() {
         group_title(ui, "Runner");
@@ -1440,8 +1726,6 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
             state.actions.push(Action::Save);
         }
     });
-
-    core.settings.game_path = game_path;
 }
 
 fn draw_options(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: &Build) {
@@ -1501,20 +1785,13 @@ fn draw_options(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: 
 }
 
 fn draw_saves(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
-    let mut saves_path = core.settings.saves_dir.clone();
     group_title(ui, "Shared save folder");
     ui.horizontal(|ui| {
-        let width = (ui.available_width() - 150.0).max(120.0);
-        let resp = ui.add_sized(
-            [width, 26.0],
-            TextEdit::singleline(&mut saves_path).hint_text("Shared data folder"),
+        ui.label(
+            RichText::new(&core.settings.saves_dir)
+                .size(12.0)
+                .color(MUTED),
         );
-        if resp.lost_focus() && resp.changed() {
-            state.actions.push(Action::SaveDirty);
-        }
-        if ui.button("Folder...").clicked() {
-            state.actions.push(Action::BrowseSaves);
-        }
         if ui.button("Open").clicked() {
             state.actions.push(Action::OpenSaves);
         }
@@ -1542,7 +1819,6 @@ fn draw_saves(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             state.actions.push(Action::RestorePrompt);
         }
     });
-    core.settings.saves_dir = saves_path;
 }
 
 fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
@@ -1561,11 +1837,40 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     hairline(ui);
     ui.add_space(14.0);
 
+    let mut game_path = core.settings.game_path.clone();
+    group_title(ui, "Game");
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 170.0).max(120.0);
+        ui.add_sized(
+            [width, 26.0],
+            TextEdit::singleline(&mut game_path)
+                .hint_text("game_scarlett_master.exe or its folder"),
+        );
+        if ui.button("Exe...").clicked() {
+            state.actions.push(Action::BrowseGameExe);
+        }
+        if ui.button("Folder...").clicked() {
+            state.actions.push(Action::BrowseGameDir);
+        }
+    });
+    ui.label(
+        RichText::new("Shared by every build. Pick the game once here.")
+            .size(11.5)
+            .color(MUTED),
+    );
+    ui.add_space(14.0);
+    hairline(ui);
+    ui.add_space(14.0);
+
     let mut mangohud = core.settings.mangohud;
     let mut mangohud_config = core.settings.mangohud_config.clone();
     let mut drpc = core.settings.drpc;
     let mut backup_keep = core.settings.backup_keep;
     let mut backup_before = core.settings.backup_before_launch;
+    let mut saves_dir = core.settings.saves_dir.clone();
+    let mut auto_launch = core.settings.auto_launch;
+    let mut default_build = core.settings.current_build.clone();
+    let mut hidden = core.settings.hide_legacy_builds.clone();
 
     group_title(ui, "Overlay");
     ui.checkbox(
@@ -1587,6 +1892,22 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
 
     group_title(ui, "Saves");
     ui.horizontal(|ui| {
+        let width = (ui.available_width() - 80.0).max(160.0);
+        ui.add_sized(
+            [width, 26.0],
+            TextEdit::singleline(&mut saves_dir).hint_text("Shared data folder"),
+        );
+        if ui.button("Folder...").clicked() {
+            state.actions.push(Action::BrowseSaves);
+        }
+    });
+    ui.label(
+        RichText::new("One save folder shared by every build.")
+            .size(11.5)
+            .color(MUTED),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
         ui.label(RichText::new("Keep backups").size(12.0).color(MUTED));
         ui.add(egui::DragValue::new(&mut backup_keep).range(1..=200));
     });
@@ -1595,6 +1916,56 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         &mut backup_before,
         RichText::new("Backup before launch").size(13.0).color(TEXT),
     );
+    ui.add_space(14.0);
+    hairline(ui);
+    ui.add_space(14.0);
+
+    group_title(ui, "Startup");
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Default build").size(12.0).color(MUTED));
+        let current_name = core
+            .builds
+            .iter()
+            .find(|build| build.id == default_build)
+            .map(|build| build.name.clone())
+            .unwrap_or_else(|| "Select a build".to_string());
+        egui::ComboBox::from_id_salt("default-build")
+            .width(180.0)
+            .selected_text(current_name)
+            .show_ui(ui, |ui| {
+                for build in &core.builds {
+                    ui.selectable_value(&mut default_build, build.id.clone(), &build.name);
+                }
+            });
+    });
+    ui.add_space(6.0);
+    ui.checkbox(
+        &mut auto_launch,
+        RichText::new("Launch the default build on open")
+            .size(13.0)
+            .color(TEXT),
+    );
+    ui.add_space(14.0);
+    hairline(ui);
+    ui.add_space(14.0);
+
+    group_title(ui, "Builds");
+    for build in &core.builds {
+        let mut visible = !hidden.iter().any(|id| id == &build.id);
+        if ui
+            .checkbox(
+                &mut visible,
+                RichText::new(&build.name).size(13.0).color(TEXT),
+            )
+            .changed()
+        {
+            if visible {
+                hidden.retain(|id| id != &build.id);
+            } else if !hidden.iter().any(|id| id == &build.id) {
+                hidden.push(build.id.clone());
+            }
+        }
+    }
     ui.add_space(14.0);
     hairline(ui);
     ui.add_space(14.0);
@@ -1653,6 +2024,13 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     core.settings.backup_keep = backup_keep;
     core.settings.backup_before_launch = backup_before;
     core.settings.drpc = drpc;
+    core.settings.game_path = game_path;
+    core.settings.saves_dir = saves_dir;
+    core.settings.auto_launch = auto_launch;
+    if default_build != core.settings.current_build {
+        state.actions.push(Action::SwitchBuild(default_build));
+    }
+    core.settings.hide_legacy_builds = hidden;
 }
 
 fn draw_option(
@@ -2029,6 +2407,50 @@ fn draw_download_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
         });
     } else if cancel {
         state.download_prompt = None;
+    }
+}
+
+fn draw_install_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
+    let Some(build_id) = state.install_prompt.clone() else {
+        return;
+    };
+    let Some(build) = core.builds.iter().find(|build| build.id == build_id) else {
+        state.install_prompt = None;
+        return;
+    };
+    if !build.install_available() {
+        state.install_prompt = None;
+        return;
+    }
+    let name = build.name.clone();
+    let hint = build.install_hint.clone();
+    let url = build.install_url.clone();
+    let mut open = false;
+    let mut close = false;
+    egui::Window::new("Install runtime")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(440.0);
+            ui.label(format!("{name} is not installed."));
+            ui.add_space(4.0);
+            ui.label(hint);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Open project page").clicked() {
+                    open = true;
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+    if open {
+        state.install_prompt = None;
+        state.actions.push(Action::OpenUrl(url));
+    } else if close {
+        state.install_prompt = None;
     }
 }
 
