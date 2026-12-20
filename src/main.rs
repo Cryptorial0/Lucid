@@ -80,6 +80,11 @@ pub enum Event {
         build_id: String,
         code: Option<i32>,
     },
+    BuildDeleted {
+        build_id: String,
+        remove_entry: bool,
+        result: Result<Vec<PathBuf>, String>,
+    },
 }
 
 pub enum CheckOutcome {
@@ -331,6 +336,27 @@ impl Core {
                 .clone();
         }
         registry.warnings
+    }
+
+    pub fn remove_overlay_build(&mut self, build_id: &str) -> Result<bool, String> {
+        let overlay_path = self.overlay_path();
+        if !overlay_path.is_file() {
+            return Ok(false);
+        }
+        let text = fs::read_to_string(&overlay_path)
+            .map_err(|err| format!("{}: {err}", overlay_path.display()))?;
+        let mut overlay: Value = serde_json::from_str(&text)
+            .map_err(|err| format!("{}: {err}", overlay_path.display()))?;
+        let removed = overlay
+            .get_mut("builds")
+            .and_then(|v| v.as_object_mut())
+            .map(|map| map.remove(build_id).is_some())
+            .unwrap_or(false);
+        if removed {
+            util::write_json_atomic(&overlay_path, &overlay)?;
+            self.reload_registry();
+        }
+        Ok(removed)
     }
 }
 
@@ -1034,6 +1060,54 @@ impl App {
                         }
                     }
                 }
+                Event::BuildDeleted {
+                    build_id,
+                    remove_entry,
+                    result,
+                } => {
+                    self.ui.deleting_build = None;
+                    let name = self
+                        .core
+                        .builds
+                        .iter()
+                        .find(|build| build.id == build_id)
+                        .map(|build| build.name.clone())
+                        .unwrap_or_else(|| build_id.clone());
+                    match result {
+                        Ok(paths) => {
+                            if let Some(values) = self.core.settings.builds.get_mut(&build_id) {
+                                values.installed_tag.clear();
+                            }
+                            if remove_entry {
+                                if let Err(err) = self.core.remove_overlay_build(&build_id) {
+                                    self.ui
+                                        .push_log(format!("[launcher] Remove entry failed: {err}"));
+                                } else {
+                                    self.core.settings.builds.remove(&build_id);
+                                }
+                            }
+                            let _ = self.core.save_settings();
+                            self.refresh_meta();
+                            let detail = if paths.is_empty() {
+                                format!("Removed {name} entry")
+                            } else {
+                                let list = paths
+                                    .iter()
+                                    .map(|p| p.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!("Deleted {name} ({list})")
+                            };
+                            self.ui.status = format!("Deleted {name}");
+                            self.ui.push_log(format!("[launcher] {detail}"));
+                        }
+                        Err(err) => {
+                            self.ui.status = format!("Delete {name} failed");
+                            self.ui.push_log(format!("[launcher] Delete failed: {err}"));
+                            self.show_alert("Delete failed", err);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1060,6 +1134,10 @@ impl App {
             Action::ApplySelfUpdate(info) => self.apply_lucid_update(info),
             Action::DownloadBuild { build_id } => self.download_build_by_id(&build_id),
             Action::InstallBuild { build_id } => self.install_build_by_id(&build_id),
+            Action::DeleteBuild {
+                build_id,
+                remove_entry,
+            } => self.delete_build_by_id(&build_id, remove_entry),
             Action::BackupNow => self.backup_now(),
             Action::RestorePrompt => self.restore_prompt(),
             Action::Restore(path) => self.restore_now(path),
@@ -1637,6 +1715,69 @@ impl App {
             self.ui.status = format!("{name} install failed");
             self.show_alert("Install failed", err);
         }
+    }
+
+    fn delete_build_by_id(&mut self, build_id: &str, remove_entry: bool) {
+        if self.ui.running {
+            self.show_alert("Busy", "Stop the game before deleting a build.");
+            return;
+        }
+        if self.ui.downloading_build.is_some()
+            || self.ui.installing_build.is_some()
+            || self.ui.updating_build.is_some()
+            || self.ui.deleting_build.is_some()
+        {
+            self.show_alert("Busy", "Wait for the current build operation to finish.");
+            return;
+        }
+        let Some(build) = self
+            .core
+            .builds
+            .iter()
+            .find(|build| build.id == build_id)
+            .cloned()
+        else {
+            self.show_alert(
+                "Build missing",
+                format!("No registry entry for {build_id}."),
+            );
+            return;
+        };
+        let values = self.core.values(&build.id);
+        let target = model::build_path(&build, &values);
+        let exists = fs::symlink_metadata(&target).is_ok();
+        if !exists && remove_entry {
+            let _ = self.tx.send(Event::BuildDeleted {
+                build_id: build.id,
+                remove_entry,
+                result: Ok(Vec::new()),
+            });
+            self.ctx.request_repaint();
+            return;
+        }
+        let home = model::home_dir();
+        let saves_dir = self.core.saves_dir();
+        let game_path = self.core.settings.game_path.clone();
+        let name = build.name.clone();
+        let id = build.id.clone();
+        self.ui.delete_prompt = None;
+        self.ui.deleting_build = Some(id.clone());
+        self.ui.status = format!("Deleting {name}...");
+        self.ui.push_log(format!(
+            "[launcher] Deleting {name} at {}",
+            target.display()
+        ));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = model::delete_build_files(&target, &home, &saves_dir, &game_path);
+            let _ = tx.send(Event::BuildDeleted {
+                build_id: id,
+                remove_entry,
+                result,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn check_lucid_update(&mut self, manual: bool) {

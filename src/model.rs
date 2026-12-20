@@ -426,7 +426,7 @@ impl Default for Settings {
             migrated: false,
             hide_legacy_builds: Vec::new(),
             builds: BTreeMap::new(),
-            drpc: false,
+            drpc: true,
             mangohud: true,
             mangohud_config: "fps,frametime".to_string(),
             auto_launch: false,
@@ -578,6 +578,115 @@ pub fn build_program(build: &Build, values: &BuildValues) -> PathBuf {
 
 pub fn build_missing(build: &Build, values: &BuildValues) -> bool {
     !build_program(build, values).is_file()
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Validate that `build_dir` is safe to delete (not root, home, saves, game
+/// folder, or an ancestor of any of them).
+pub fn validate_delete_target(
+    build_dir: &Path,
+    home: &Path,
+    saves_dir: &Path,
+    game_path: &str,
+) -> Result<(), String> {
+    if build_dir.as_os_str().is_empty() {
+        return Err("Build path is empty.".to_string());
+    }
+    if build_dir.parent().is_none() {
+        return Err(format!(
+            "Refusing to delete root path {}",
+            build_dir.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(build_dir)
+        .map_err(|err| format!("{}: {err}", build_dir.display()))?;
+    if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to delete non-directory path {}",
+            build_dir.display()
+        ));
+    }
+    let target = canonical_or_raw(build_dir);
+    let mut protected: Vec<(&str, PathBuf)> = vec![
+        ("home directory", canonical_or_raw(home)),
+        ("saves directory", canonical_or_raw(saves_dir)),
+    ];
+    let game_trimmed = game_path.trim();
+    if !game_trimmed.is_empty() {
+        protected.push((
+            "game directory",
+            canonical_or_raw(&game_folder(game_trimmed)),
+        ));
+    }
+    for (label, guard) in protected {
+        if guard.as_os_str().is_empty() {
+            continue;
+        }
+        if target == guard {
+            return Err(format!(
+                "Refusing to delete {label} ({}).",
+                build_dir.display()
+            ));
+        }
+        if guard.starts_with(&target) {
+            return Err(format!(
+                "Refusing to delete {} because it contains your {label} ({}).",
+                build_dir.display(),
+                guard.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Delete an installed build folder safely. If `build_dir` is a symlink (such
+/// as PengVIn's `current -> versions/<hash>`), removes the symlink and the
+/// version directory it points to when that target lives under `versions/`.
+pub fn delete_build_files(
+    build_dir: &Path,
+    home: &Path,
+    saves_dir: &Path,
+    game_path: &str,
+) -> Result<Vec<PathBuf>, String> {
+    validate_delete_target(build_dir, home, saves_dir, game_path)?;
+    let meta = std::fs::symlink_metadata(build_dir)
+        .map_err(|err| format!("{}: {err}", build_dir.display()))?;
+    let mut removed = Vec::new();
+    if meta.file_type().is_symlink() {
+        let symlink_target = std::fs::read_link(build_dir).ok().map(|raw| {
+            if raw.is_absolute() {
+                raw
+            } else {
+                build_dir.parent().unwrap_or(Path::new(".")).join(raw)
+            }
+        });
+        std::fs::remove_file(build_dir)
+            .map_err(|err| format!("remove {}: {err}", build_dir.display()))?;
+        removed.push(build_dir.to_path_buf());
+        if let Some(target) = symlink_target {
+            let in_versions = target
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n == "versions")
+                .unwrap_or(false);
+            if in_versions
+                && target.is_dir()
+                && validate_delete_target(&target, home, saves_dir, game_path).is_ok()
+            {
+                std::fs::remove_dir_all(&target)
+                    .map_err(|err| format!("remove {}: {err}", target.display()))?;
+                removed.push(target);
+            }
+        }
+    } else {
+        std::fs::remove_dir_all(build_dir)
+            .map_err(|err| format!("remove {}: {err}", build_dir.display()))?;
+        removed.push(build_dir.to_path_buf());
+    }
+    Ok(removed)
 }
 
 pub fn build_version(build: &Build, values: &BuildValues) -> String {

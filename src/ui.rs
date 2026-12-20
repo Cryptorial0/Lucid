@@ -149,6 +149,10 @@ pub enum Action {
     InstallBuild {
         build_id: String,
     },
+    DeleteBuild {
+        build_id: String,
+        remove_entry: bool,
+    },
     BackupNow,
     RestorePrompt,
     Restore(PathBuf),
@@ -211,6 +215,9 @@ pub struct UiState {
     pub install_prompt: Option<String>,
     pub installing_build: Option<String>,
     pub updating_build: Option<String>,
+    pub delete_prompt: Option<String>,
+    pub delete_remove_entry: bool,
+    pub deleting_build: Option<String>,
     pub add_build: Option<AddBuildDraft>,
     pub saves_info: Option<String>,
     pub saves_info_pending: bool,
@@ -264,6 +271,9 @@ impl UiState {
             install_prompt: None,
             installing_build: None,
             updating_build: None,
+            delete_prompt: None,
+            delete_remove_entry: false,
+            deleting_build: None,
             add_build: None,
             saves_info: None,
             saves_info_pending: false,
@@ -635,6 +645,7 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
     let busy_bar = state.installing_build.is_some()
         || state.downloading_build.is_some()
         || state.updating_build.is_some()
+        || state.deleting_build.is_some()
         || state.self_updating
         || state.installing_mod.is_some();
     let drawer_height =
@@ -682,6 +693,7 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
     draw_self_update(ctx, state);
     draw_download_prompt(ctx, core, state);
     draw_install_prompt(ctx, core, state);
+    draw_delete_prompt(ctx, core, state);
     draw_restore(ctx, core, state);
     draw_add_build(ctx, state);
     draw_install(ctx, state);
@@ -719,7 +731,8 @@ fn draw_header(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
             let busy = state.running
                 || state.updating_build.is_some()
                 || state.installing_build.is_some()
-                || state.downloading_build.is_some();
+                || state.downloading_build.is_some()
+                || state.deleting_build.is_some();
             let active_name = core
                 .active_build()
                 .map(|build| build.name.as_str())
@@ -749,6 +762,14 @@ fn draw_header(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                     .map(|b| b.name.as_str())
                     .unwrap_or(id);
                 format!("Installing {n}")
+            } else if let Some(id) = state.deleting_build.as_deref() {
+                let n = core
+                    .builds
+                    .iter()
+                    .find(|b| b.id == id)
+                    .map(|b| b.name.as_str())
+                    .unwrap_or(id);
+                format!("Deleting {n}")
             } else if let Some(id) = state.downloading_build.as_deref() {
                 let n = core
                     .builds
@@ -895,7 +916,8 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         let downloading = state.downloading_build.as_deref() == Some(build.id.as_str());
         let installing = state.installing_build.as_deref() == Some(build.id.as_str());
         let updating = state.updating_build.as_deref() == Some(build.id.as_str());
-        let busy = downloading || installing || updating;
+        let deleting = state.deleting_build.as_deref() == Some(build.id.as_str());
+        let busy = downloading || installing || updating || deleting;
         let dot_color = if busy {
             ACCENT
         } else if run_missing {
@@ -2411,11 +2433,18 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
     }
 
     let updating = state.updating_build.as_deref() == Some(build.id.as_str());
+    let deleting = state.deleting_build.as_deref() == Some(build.id.as_str());
     let run_missing = meta.as_ref().map(|m| m.run_missing).unwrap_or(false);
+    let build_dir_exists = meta
+        .as_ref()
+        .map(|m| std::fs::symlink_metadata(&m.path).is_ok())
+        .unwrap_or(false);
+    let is_custom = model::entry_template(crate::DEFAULT_REGISTRY, &build.id).is_none();
     let any_busy = state.running
         || state.updating_build.is_some()
         || state.installing_build.is_some()
-        || state.downloading_build.is_some();
+        || state.downloading_build.is_some()
+        || state.deleting_build.is_some();
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0_f32, HAIRLINE))
@@ -2472,6 +2501,30 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
                 }
                 if ui.button("Save settings").clicked() {
                     state.actions.push(Action::Save);
+                }
+                let delete_label = if deleting {
+                    "Deleting..."
+                } else {
+                    "Delete build"
+                };
+                let can_delete = !any_busy && (build_dir_exists || is_custom);
+                let delete_btn =
+                    egui::Button::new(RichText::new(delete_label).color(if can_delete {
+                        ACCENT
+                    } else {
+                        MUTED
+                    }))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if can_delete {
+                            with_alpha(ACCENT, 0.55)
+                        } else {
+                            HAIRLINE
+                        },
+                    ));
+                if ui.add_enabled(can_delete, delete_btn).clicked() {
+                    state.delete_remove_entry = is_custom;
+                    state.delete_prompt = Some(build.id.clone());
                 }
             });
         });
@@ -2924,6 +2977,7 @@ fn draw_output(ui: &mut egui::Ui, state: &mut UiState, open_t: f32) {
     let busy = state.installing_build.is_some()
         || state.downloading_build.is_some()
         || state.updating_build.is_some()
+        || state.deleting_build.is_some()
         || state.self_updating
         || state.installing_mod.is_some();
     if busy {
@@ -3290,6 +3344,81 @@ fn draw_install_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
         state.actions.push(Action::OpenUrl(url));
     } else if close {
         state.install_prompt = None;
+    }
+}
+
+fn draw_delete_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
+    let Some(build_id) = state.delete_prompt.clone() else {
+        return;
+    };
+    if state.deleting_build.as_deref() == Some(build_id.as_str()) {
+        state.delete_prompt = None;
+        return;
+    }
+    let Some(build) = core.builds.iter().find(|build| build.id == build_id) else {
+        state.delete_prompt = None;
+        return;
+    };
+    let values = core.values(&build.id);
+    let target = model::build_path(build, &values);
+    let target_exists = std::fs::symlink_metadata(&target).is_ok();
+    let is_custom = model::entry_template(crate::DEFAULT_REGISTRY, &build.id).is_none();
+    let name = build.name.clone();
+    let mut confirm = false;
+    let mut cancel = false;
+    egui::Window::new("Delete build")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(420.0);
+            if target_exists {
+                ui.label(format!("Delete installed files for {name}?"));
+                ui.add_space(4.0);
+                ui.monospace(target.display().to_string());
+            } else {
+                ui.label(format!("No installed folder found for {name}."));
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Shared saves and backups will not be deleted.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            if is_custom {
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut state.delete_remove_entry,
+                    "Also remove from launcher list",
+                );
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let label = if target_exists {
+                    "Delete"
+                } else {
+                    "Remove entry"
+                };
+                let btn = egui::Button::new(RichText::new(label).color(Color32::WHITE))
+                    .fill(ACCENT)
+                    .stroke(Stroke::NONE);
+                if ui.add_enabled(target_exists || is_custom, btn).clicked() {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirm {
+        let remove_entry = is_custom && state.delete_remove_entry;
+        state.delete_prompt = None;
+        state.actions.push(Action::DeleteBuild {
+            build_id: build.id.clone(),
+            remove_entry,
+        });
+    } else if cancel {
+        state.delete_prompt = None;
     }
 }
 

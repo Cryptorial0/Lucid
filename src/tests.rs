@@ -1504,8 +1504,16 @@ fn ui_lays_out_without_a_window() {
     state.installing_build = None;
 
     state.updating_build = Some("pengvin".to_string());
-    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
     state.updating_build = None;
+
+    state.delete_prompt = Some("vodka".to_string());
+    let _ = ctx.run(input.clone(), |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.delete_prompt = None;
+
+    state.deleting_build = Some("vodka".to_string());
+    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+    state.deleting_build = None;
 
     assert_eq!(state.status, "Ready");
 }
@@ -1882,4 +1890,86 @@ fn drpc_sets_and_clears_activity_over_ipc() {
     drop(stream);
     server.join().unwrap();
     let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn delete_build_files_validates_and_removes_safely() {
+    let temp = temp("delete-build");
+    let home = temp.path.join("home");
+    let saves = temp.path.join("data").join("saves");
+    let game_dir = temp.path.join("games").join("GTAVI");
+    let build_dir = temp.path.join("builds").join("vodka");
+    let sibling_dir = temp.path.join("builds").join("larp");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&saves).unwrap();
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::write(build_dir.join("vodka.exe"), b"MZ").unwrap();
+    fs::write(sibling_dir.join("larp.exe"), b"MZ").unwrap();
+    fs::write(saves.join("save.bin"), b"keep").unwrap();
+
+    let game_str = game_dir.to_string_lossy().into_owned();
+    assert!(model::validate_delete_target(&home, &home, &saves, &game_str).is_err());
+    assert!(model::validate_delete_target(&saves, &home, &saves, &game_str).is_err());
+    assert!(model::validate_delete_target(&game_dir, &home, &saves, &game_str).is_err());
+    assert!(model::validate_delete_target(&temp.path, &home, &saves, &game_str).is_err());
+
+    let removed = model::delete_build_files(&build_dir, &home, &saves, &game_str).unwrap();
+    assert_eq!(removed, vec![build_dir.clone()]);
+    assert!(!build_dir.exists());
+    assert!(sibling_dir.join("larp.exe").is_file());
+    assert!(saves.join("save.bin").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_build_files_handles_pengvin_current_symlink() {
+    let temp = temp("delete-symlink");
+    let home = temp.path.join("home");
+    let saves = temp.path.join("saves");
+    let pv_root = temp.path.join("PengVIn");
+    let version_dir = pv_root.join("versions").join("abc1234");
+    let pv_saves = pv_root.join("saves");
+    let current = pv_root.join("current");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&saves).unwrap();
+    fs::create_dir_all(&version_dir).unwrap();
+    fs::create_dir_all(&pv_saves).unwrap();
+    fs::write(version_dir.join("pengvin"), b"bin").unwrap();
+    fs::write(pv_saves.join("slot.bin"), b"keep").unwrap();
+    std::os::unix::fs::symlink(&version_dir, &current).unwrap();
+
+    let removed = model::delete_build_files(&current, &home, &saves, "").unwrap();
+    assert_eq!(removed.len(), 2);
+    assert!(fs::symlink_metadata(&current).is_err());
+    assert!(!version_dir.exists());
+    assert!(pv_saves.join("slot.bin").is_file());
+}
+
+#[test]
+fn core_removes_custom_overlay_build() {
+    let temp = temp("remove-overlay");
+    let cfg = temp.path.join("config");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(
+        cfg.join("builds.json"),
+        serde_json::to_string_pretty(&json!({
+            "builds": {
+                "my-fork": {
+                    "id": "my-fork",
+                    "name": "My Fork",
+                    "path": "/tmp/my-fork",
+                    "linux_dir": "linux"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut core = Core::open(cfg, temp.path.join("data"), Vec::new(), false);
+    assert!(core.builds.iter().any(|b| b.id == "my-fork"));
+    assert!(core.remove_overlay_build("my-fork").unwrap());
+    assert!(!core.builds.iter().any(|b| b.id == "my-fork"));
+    assert!(!core.remove_overlay_build("my-fork").unwrap());
 }
