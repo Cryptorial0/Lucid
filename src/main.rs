@@ -585,7 +585,8 @@ impl App {
             return;
         };
         let values = self.core.values(&build.id);
-        let target = model::build_path(&build, &values).join("mods");
+        let target = model::build_mods_dir(&build, &values);
+        let prefer_linux = build.is_native() && !cfg!(windows);
         let dir = self.portwatch_dir();
         let build_id = build.id.clone();
         self.ui.installing_mod = Some(mod_id.clone());
@@ -595,8 +596,15 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let result =
-                portwatch::prepare_install(&dir, &mod_id, &name, &repo, &build_id, &target);
+            let result = portwatch::prepare_install_for(
+                &dir,
+                &mod_id,
+                &name,
+                &repo,
+                &build_id,
+                &target,
+                prefer_linux,
+            );
             let _ = tx.send(Event::ModPrepared(result));
             ctx.request_repaint();
         });

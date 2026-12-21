@@ -860,6 +860,11 @@ fn default_registry_has_live_release_sources() {
     assert!(pengvin.can_auto_install());
     assert_eq!(pengvin.portwatch, "pengvin");
     assert_eq!(pengvin.version.file, "channel");
+    assert_eq!(pengvin.mods_dir, "~/.local/share/PengVIn/mods");
+    assert_eq!(
+        model::build_mods_dir(pengvin, &BuildValues::default()),
+        model::home_dir().join(".local/share/PengVIn/mods")
+    );
     assert!(pengvin.supported_on_os("linux"));
     assert!(!pengvin.supported_on_os("windows"));
 }

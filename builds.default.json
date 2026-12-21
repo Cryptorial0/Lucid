@@ -250,6 +250,7 @@
       "name": "PengVIn",
       "order": 50,
       "path": "~/.local/share/PengVIn/current",
+      "mods_dir": "~/.local/share/PengVIn/mods",
       "linux_dir": "linux",
       "exe_hint": "",
       "portwatch": "pengvin",

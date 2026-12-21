@@ -680,7 +680,7 @@ fn parse_releases(payload: &str) -> Result<Vec<GhRelease>, String> {
         .map_err(|err| format!("GitHub response shape is unexpected: {err}"))
 }
 
-fn best_zip_asset(assets: &[Asset]) -> Option<&Asset> {
+fn best_zip_asset_for(assets: &[Asset], prefer_linux: bool) -> Option<&Asset> {
     let mut best: Option<(&Asset, i32)> = None;
     for asset in assets {
         let name = asset.name.to_lowercase();
@@ -691,10 +691,18 @@ fn best_zip_asset(assets: &[Asset]) -> Option<&Asset> {
             continue;
         }
         let mut score = 0;
-        if name.contains("win") {
+        if prefer_linux {
+            if name.contains("linux") {
+                score += 3;
+            } else if name.contains("win") {
+                score -= 2;
+            }
+        } else if name.contains("win") {
             score += 2;
+        } else if name.contains("linux") {
+            score -= 2;
         }
-        if name.contains("64") || name.contains("x64") {
+        if name.contains("64") || name.contains("x86_64") || name.contains("x64") {
             score += 1;
         }
         if best.map(|(_, s)| score > s).unwrap_or(true) {
@@ -705,14 +713,22 @@ fn best_zip_asset(assets: &[Asset]) -> Option<&Asset> {
 }
 
 /// Pick the newest release (stable before prerelease) that ships a zip asset.
+#[allow(dead_code)]
 pub fn select_release_asset(payload: &str) -> Result<Option<(String, Asset)>, String> {
+    select_release_asset_for(payload, false)
+}
+
+pub fn select_release_asset_for(
+    payload: &str,
+    prefer_linux: bool,
+) -> Result<Option<(String, Asset)>, String> {
     let releases = parse_releases(payload)?;
     for stable_only in [true, false] {
         for release in &releases {
             if stable_only && release.prerelease {
                 continue;
             }
-            if let Some(asset) = best_zip_asset(&release.assets) {
+            if let Some(asset) = best_zip_asset_for(&release.assets, prefer_linux) {
                 return Ok(Some((release.tag_name.clone(), asset.clone())));
             }
         }
@@ -728,11 +744,16 @@ pub fn repo_url(repo: &str) -> String {
     format!("https://github.com/{repo}")
 }
 
+#[allow(dead_code)]
 pub fn fetch_latest_zip(repo: &str) -> Result<(String, Asset), String> {
+    fetch_latest_zip_for(repo, false)
+}
+
+pub fn fetch_latest_zip_for(repo: &str, prefer_linux: bool) -> Result<(String, Asset), String> {
     let agent = agent();
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
     let payload = fetch_text(&agent, &url)?;
-    select_release_asset(&payload)?.ok_or_else(|| {
+    select_release_asset_for(&payload, prefer_linux)?.ok_or_else(|| {
         format!("No .zip release asset for {repo}. Install it manually from the release page.")
     })
 }
@@ -804,7 +825,8 @@ fn list_files(root: &Path) -> Vec<String> {
 }
 
 /// If the archive wrapped everything in one top-level folder, return its
-/// contents root.
+/// contents root. Preserves PengVIn package folders (`<id>/mod.toml`) intact so
+/// PengVIn's package loader discovers them by subfolder name.
 pub fn content_root(extract_dir: &Path) -> PathBuf {
     let Ok(read_dir) = fs::read_dir(extract_dir) else {
         return extract_dir.to_path_buf();
@@ -823,7 +845,11 @@ pub fn content_root(extract_dir: &Path) -> PathBuf {
         }
     }
     if dirs.len() == 1 && files == 0 {
-        dirs.remove(0)
+        if dirs[0].join("mod.toml").is_file() {
+            extract_dir.to_path_buf()
+        } else {
+            dirs.remove(0)
+        }
     } else {
         extract_dir.to_path_buf()
     }
@@ -845,6 +871,7 @@ pub struct InstallPlan {
 }
 
 /// Download the newest zip release for a mod into staging and list its files.
+#[allow(dead_code)]
 pub fn prepare_install(
     portwatch_dir: &Path,
     mod_id: &str,
@@ -853,7 +880,19 @@ pub fn prepare_install(
     build_id: &str,
     target: &Path,
 ) -> Result<InstallPlan, String> {
-    let (tag, asset) = fetch_latest_zip(repo)?;
+    prepare_install_for(portwatch_dir, mod_id, name, repo, build_id, target, false)
+}
+
+pub fn prepare_install_for(
+    portwatch_dir: &Path,
+    mod_id: &str,
+    name: &str,
+    repo: &str,
+    build_id: &str,
+    target: &Path,
+    prefer_linux: bool,
+) -> Result<InstallPlan, String> {
+    let (tag, asset) = fetch_latest_zip_for(repo, prefer_linux)?;
     let staging = staging_dir(portwatch_dir, mod_id);
     if staging.exists() {
         fs::remove_dir_all(&staging).map_err(|err| format!("{}: {err}", staging.display()))?;
@@ -894,6 +933,138 @@ pub fn conflicts(plan: &InstallPlan, target: &Path) -> Vec<String> {
         .collect()
 }
 
+fn is_valid_pengvin_mod_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+}
+
+/// Extract PengVIn native package/library IDs from a relative file list:
+/// `<id>/mod.toml` package directories and loose top-level `<id>.so` files.
+pub fn detect_pengvin_mod_ids(files: &[String], include_loose_so: bool) -> Vec<String> {
+    let mut ids = Vec::new();
+    for rel in files {
+        let normalized = rel.replace('\\', "/");
+        let parts: Vec<&str> = normalized.split('/').collect();
+        if parts.len() == 2 && parts[1] == "mod.toml" && is_valid_pengvin_mod_id(parts[0]) {
+            ids.push(parts[0].to_string());
+        } else if include_loose_so && parts.len() == 1 && parts[0].ends_with(".so") {
+            let stem = parts[0].trim_end_matches(".so");
+            if is_valid_pengvin_mod_id(stem) {
+                ids.push(stem.to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn format_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        key.to_string()
+    } else {
+        format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+/// Atomically update `[enabled]` entries in `<mods_root>/.pengvin/state.toml`.
+/// Passing `Some(true)` enables the listed mod IDs; `None` removes them.
+pub fn update_pengvin_state_toml(
+    mods_root: &Path,
+    ids: &[String],
+    set_to: Option<bool>,
+) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let state_dir = mods_root.join(".pengvin");
+    let state_path = state_dir.join("state.toml");
+    let existing = fs::read_to_string(&state_path).unwrap_or_default();
+
+    let mut enabled_map: BTreeMap<String, bool> = BTreeMap::new();
+    let mut other_lines: Vec<String> = Vec::new();
+    let mut in_enabled = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_enabled = trimmed == "[enabled]";
+            if !in_enabled {
+                other_lines.push(line.to_string());
+            }
+            continue;
+        }
+        if in_enabled {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((raw_k, raw_v)) = trimmed.split_once('=') {
+                let k = raw_k
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
+                let v_str = raw_v.split('#').next().unwrap_or("").trim();
+                if v_str == "true" || v_str == "false" {
+                    enabled_map.insert(k, v_str == "true");
+                    continue;
+                }
+            }
+        }
+        other_lines.push(line.to_string());
+    }
+
+    for id in ids {
+        if !is_valid_pengvin_mod_id(id) {
+            continue;
+        }
+        match set_to {
+            Some(val) => {
+                enabled_map.insert(id.clone(), val);
+            }
+            None => {
+                enabled_map.remove(id);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if !enabled_map.is_empty() {
+        out.push_str("[enabled]\n");
+        for (k, v) in &enabled_map {
+            out.push_str(&format!("{} = {}\n", format_toml_key(k), v));
+        }
+    }
+    let extra = other_lines.join("\n");
+    let extra_trimmed = extra.trim();
+    if !extra_trimmed.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(extra_trimmed);
+        out.push('\n');
+    }
+
+    fs::create_dir_all(&state_dir).map_err(|err| format!("{}: {err}", state_dir.display()))?;
+    let tmp = state_dir.join(format!(
+        ".state.toml.tmp.{}.{}",
+        std::process::id(),
+        util::now_nanos()
+    ));
+    fs::write(&tmp, out.as_bytes()).map_err(|err| format!("{}: {err}", tmp.display()))?;
+    fs::rename(&tmp, &state_path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {err}", state_path.display())
+    })
+}
+
 /// Copy the staged files into `target` and record them for uninstall.
 pub fn apply_install(
     plan: &InstallPlan,
@@ -904,6 +1075,19 @@ pub fn apply_install(
         return Err("nothing to install".to_string());
     }
     fs::create_dir_all(target).map_err(|err| format!("{}: {err}", target.display()))?;
+    if let Ok(entries) = fs::read_dir(&plan.content) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == "__MACOSX" {
+                continue;
+            }
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let dir_dest = target.join(name);
+                fs::create_dir_all(&dir_dest)
+                    .map_err(|err| format!("{}: {err}", dir_dest.display()))?;
+            }
+        }
+    }
     for relative in &plan.files {
         let source = plan.content.join(relative);
         let destination = target.join(relative);
@@ -912,6 +1096,13 @@ pub fn apply_install(
         }
         fs::copy(&source, &destination)
             .map_err(|err| format!("copy {}: {err}", destination.display()))?;
+    }
+    let is_pengvin = plan.build_id == "pengvin";
+    let pengvin_ids = detect_pengvin_mod_ids(&plan.files, is_pengvin);
+    if !pengvin_ids.is_empty()
+        && (is_pengvin || plan.files.iter().any(|f| f.ends_with("/mod.toml")))
+    {
+        let _ = update_pengvin_state_toml(target, &pengvin_ids, Some(true));
     }
     let entry = InstalledMod {
         mod_id: plan.mod_id.clone(),
@@ -963,6 +1154,10 @@ pub fn uninstall(installed_path: &Path, mod_id: &str, build_id: &str) -> Result<
         if let Some(parent) = path.parent() {
             prune_empty_dirs(parent, &target);
         }
+    }
+    let pengvin_ids = detect_pengvin_mod_ids(&entry.files, entry.build_id == "pengvin");
+    if !pengvin_ids.is_empty() && target.join(".pengvin").join("state.toml").is_file() {
+        let _ = update_pengvin_state_toml(&target, &pengvin_ids, None);
     }
     write_installed(installed_path, &installed)?;
     Ok(removed)
@@ -1030,6 +1225,76 @@ mod tests {
         fs::create_dir_all(&flat).unwrap();
         fs::write(flat.join("plugin.dll"), b"x").unwrap();
         assert_eq!(content_root(&flat), flat);
+
+        // PengVIn `<id>/mod.toml` single-folder packages must NOT be unwrapped.
+        let pv_pkg = temp.path.join("pv");
+        fs::create_dir_all(pv_pkg.join("custom-radio")).unwrap();
+        fs::write(pv_pkg.join("custom-radio/mod.toml"), b"name = \"CR\"\n").unwrap();
+        fs::write(pv_pkg.join("custom-radio/libcustom_radio.so"), b"ELF").unwrap();
+        assert_eq!(content_root(&pv_pkg), pv_pkg);
+    }
+
+    #[test]
+    fn pengvin_mod_install_auto_enables_and_uninstall_cleans_state() {
+        let payload = r#"[
+            {"tag_name": "v0.2.5", "prerelease": false, "assets": [
+                {"name": "custom-radio-win64.zip", "browser_download_url": "https://example.invalid/win.zip", "size": 10},
+                {"name": "custom-radio-linux-x86_64.zip", "browser_download_url": "https://example.invalid/linux.zip", "size": 20}
+            ]}
+        ]"#;
+        let (_, win_asset) = select_release_asset_for(payload, false).unwrap().unwrap();
+        assert_eq!(win_asset.name, "custom-radio-win64.zip");
+        let (_, linux_asset) = select_release_asset_for(payload, true).unwrap().unwrap();
+        assert_eq!(linux_asset.name, "custom-radio-linux-x86_64.zip");
+
+        let temp = util::TempDir::new("pw-pengvin");
+        let portwatch_dir = temp.path.join("portwatch");
+        let staging = portwatch_dir.join("staging/pengvin-custom-radio");
+        let content = staging.join("files");
+        fs::create_dir_all(content.join("custom-radio")).unwrap();
+        fs::create_dir_all(content.join("Custom Radio Music")).unwrap();
+        fs::write(
+            content.join("custom-radio/mod.toml"),
+            b"name = \"Custom Radio\"\nenabled = false\nabi = \"1.4\"\n",
+        )
+        .unwrap();
+        fs::write(content.join("custom-radio/libcustom_radio.so"), b"ELF").unwrap();
+
+        let target = temp.path.join("PengVIn/mods");
+        let plan = InstallPlan {
+            mod_id: "pengvin-custom-radio".to_string(),
+            name: "PengVIn Custom Radio".to_string(),
+            repo: "Atitla/pengvin-custom-radio".to_string(),
+            tag: "v0.2.5".to_string(),
+            asset_name: "custom-radio-linux-x86_64.zip".to_string(),
+            asset_size: 20,
+            staging,
+            content,
+            files: vec![
+                "custom-radio/mod.toml".to_string(),
+                "custom-radio/libcustom_radio.so".to_string(),
+            ],
+            build_id: "pengvin".to_string(),
+            target: target.clone(),
+        };
+
+        let inst_path = installed_path(&portwatch_dir);
+        apply_install(&plan, &target, &inst_path).unwrap();
+        assert!(target.join("custom-radio/mod.toml").is_file());
+        assert!(target.join("custom-radio/libcustom_radio.so").is_file());
+        assert!(target.join("Custom Radio Music").is_dir());
+        let state_toml = fs::read_to_string(target.join(".pengvin/state.toml")).unwrap();
+        assert!(state_toml.contains("[enabled]"));
+        assert!(state_toml.contains("custom-radio = true"));
+
+        // Preserves sibling mod states across uninstall.
+        update_pengvin_state_toml(&target, &["other-mod".to_string()], Some(false)).unwrap();
+        let removed = uninstall(&inst_path, "pengvin-custom-radio", "pengvin").unwrap();
+        assert_eq!(removed, 2);
+        assert!(!target.join("custom-radio").exists());
+        let state_after = fs::read_to_string(target.join(".pengvin/state.toml")).unwrap();
+        assert!(!state_after.contains("custom-radio"));
+        assert!(state_after.contains("other-mod = false"));
     }
 
     #[test]

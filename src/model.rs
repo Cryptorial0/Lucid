@@ -134,6 +134,9 @@ pub struct Build {
     pub name: String,
     pub order: i64,
     pub path: String,
+    /// Optional explicit mods folder (for example `~/.local/share/PengVIn/mods`
+    /// when `path` points to a versioned `current` symlink).
+    pub mods_dir: String,
     pub linux_dir: String,
     pub exe_hint: String,
     /// Native command template used instead of `<path>/<linux_dir>/run.sh`.
@@ -180,6 +183,7 @@ impl Default for Build {
             name: String::new(),
             order: 100,
             path: String::new(),
+            mods_dir: String::new(),
             linux_dir: "linux".to_string(),
             exe_hint: String::new(),
             command: String::new(),
@@ -523,6 +527,15 @@ pub fn build_path(build: &Build, values: &BuildValues) -> PathBuf {
 
 pub fn build_linux_dir(build: &Build, values: &BuildValues) -> PathBuf {
     build_path(build, values).join(&build.linux_dir)
+}
+
+pub fn build_mods_dir(build: &Build, values: &BuildValues) -> PathBuf {
+    let custom = build.mods_dir.trim();
+    if !custom.is_empty() {
+        expand(custom)
+    } else {
+        build_path(build, values).join("mods")
+    }
 }
 
 /// The folder holding the title files, whether the selected game path is the
