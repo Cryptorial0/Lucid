@@ -218,6 +218,7 @@ pub struct UiState {
     pub delete_prompt: Option<String>,
     pub delete_remove_entry: bool,
     pub deleting_build: Option<String>,
+    pub fetching_github: bool,
     pub add_build: Option<AddBuildDraft>,
     pub saves_info: Option<String>,
     pub saves_info_pending: bool,
@@ -274,6 +275,7 @@ impl UiState {
             delete_prompt: None,
             delete_remove_entry: false,
             deleting_build: None,
+            fetching_github: false,
             add_build: None,
             saves_info: None,
             saves_info_pending: false,
@@ -555,57 +557,64 @@ fn ranked_builds(snapshot: &portwatch::Snapshot) -> Vec<(&String, &portwatch::Bu
 }
 
 fn detect_protons() -> Vec<String> {
-    let home = model::home_dir();
-    let roots = [
-        home.join(".local/share/Steam/compatibilitytools.d"),
-        home.join(".steam/root/compatibilitytools.d"),
-        home.join(".local/share/Steam/steamapps/common"),
-        home.join(".steam/root/steamapps/common"),
-        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"),
-        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common"),
-        PathBuf::from("/usr/share/steam/compatibilitytools.d"),
-    ];
-    let mut found: Vec<String> = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for root in roots {
-        let Ok(read_dir) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        let mut entries: Vec<_> = read_dir.flatten().map(|entry| entry.path()).collect();
-        entries.sort();
-        entries.reverse();
-        for path in entries {
-            if !path.is_dir() {
+    #[cfg(windows)]
+    {
+        return Vec::new();
+    }
+    #[cfg(not(windows))]
+    {
+        let home = model::home_dir();
+        let roots = [
+            home.join(".local/share/Steam/compatibilitytools.d"),
+            home.join(".steam/root/compatibilitytools.d"),
+            home.join(".local/share/Steam/steamapps/common"),
+            home.join(".steam/root/steamapps/common"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common"),
+            PathBuf::from("/usr/share/steam/compatibilitytools.d"),
+        ];
+        let mut found: Vec<String> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for root in roots {
+            let Ok(read_dir) = std::fs::read_dir(&root) else {
                 continue;
-            }
-            let proton = path.join("proton");
-            let executable = std::fs::metadata(&proton)
-                .map(|metadata| {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        metadata.permissions().mode() & 0o111 != 0
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        metadata.is_file()
-                    }
-                })
-                .unwrap_or(false);
-            if !executable {
-                continue;
-            }
-            let resolved = path
-                .canonicalize()
-                .unwrap_or(path)
-                .to_string_lossy()
-                .into_owned();
-            if seen.insert(resolved.clone()) {
-                found.push(resolved);
+            };
+            let mut entries: Vec<_> = read_dir.flatten().map(|entry| entry.path()).collect();
+            entries.sort();
+            entries.reverse();
+            for path in entries {
+                if !path.is_dir() {
+                    continue;
+                }
+                let proton = path.join("proton");
+                let executable = std::fs::metadata(&proton)
+                    .map(|metadata| {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            metadata.permissions().mode() & 0o111 != 0
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            metadata.is_file()
+                        }
+                    })
+                    .unwrap_or(false);
+                if !executable {
+                    continue;
+                }
+                let resolved = path
+                    .canonicalize()
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned();
+                if seen.insert(resolved.clone()) {
+                    found.push(resolved);
+                }
             }
         }
+        found
     }
-    found
 }
 
 pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
@@ -647,6 +656,7 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
         || state.updating_build.is_some()
         || state.deleting_build.is_some()
         || state.self_updating
+        || state.fetching_github
         || state.installing_mod.is_some();
     let drawer_height =
         24.0 + if busy_bar { 10.0 } else { 0.0 } + if log_t > 0.001 { 196.0 * log_t } else { 0.0 };
@@ -944,6 +954,8 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                         "installing...".to_string()
                     } else if updating {
                         "updating...".to_string()
+                    } else if deleting {
+                        "deleting...".to_string()
                     } else if run_missing {
                         "not installed".to_string()
                     } else if version.is_empty() {
@@ -1132,11 +1144,13 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&build.name).size(24.0).color(TEXT));
                         if let Some(m) = &meta {
-                            if !m.version.is_empty() {
+                            if !m.run_missing && !m.version.is_empty() {
                                 badge(ui, &m.version, TEXT, RAISED, CARD_BORDER);
                             }
                             if m.native {
                                 tinted_badge(ui, "Native Linux", SUCCESS);
+                            } else if cfg!(windows) {
+                                tinted_badge(ui, "Native Windows", BLUE);
                             } else {
                                 badge(ui, "Wine / Proton", MUTED, RAISED, HAIRLINE);
                             }
@@ -1209,8 +1223,13 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                             state.install_prompt = Some(build.id.clone());
                         }
                     } else {
+                        let op_busy = state.downloading_build.is_some()
+                            || state.installing_build.is_some()
+                            || state.updating_build.is_some()
+                            || state.deleting_build.is_some();
                         if ui
-                            .add(
+                            .add_enabled(
+                                !op_busy,
                                 egui::Button::new(
                                     RichText::new("Play")
                                         .size(15.0)
@@ -1225,7 +1244,8 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                             state.actions.push(Action::Launch);
                         }
                         if ui
-                            .add(
+                            .add_enabled(
+                                !op_busy,
                                 egui::Button::new(RichText::new("Dry run").size(13.0).color(MUTED))
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(Stroke::new(1.0_f32, HAIRLINE))
@@ -1244,16 +1264,27 @@ fn draw_build(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     if let Some(m) = &meta {
         if m.run_missing {
             ui.add_space(6.0);
+            let expected_entry = if cfg!(windows) {
+                if build.exe_hint.trim().is_empty() {
+                    "larp.exe".to_string()
+                } else {
+                    build.exe_hint.trim().replace('/', "\\")
+                }
+            } else {
+                "run.sh".to_string()
+            };
             let message = if m.native {
                 if can_install {
-                    "Not installed. Open the project page to install the runtime, or set the command in builds.json."
+                    "Not installed. Open the project page to install the runtime, or set the command in builds.json.".to_string()
                 } else {
-                    "The runtime command is missing. Install it or fix the command in builds.json."
+                    "The runtime command is missing. Install it or fix the command in builds.json.".to_string()
                 }
             } else if can_download {
-                "Not installed. Download the newest release here, or set a folder that already has run.sh."
+                format!(
+                    "Not installed. Download the newest release here, or set a folder that already has {expected_entry}."
+                )
             } else {
-                "run.sh is missing. Fix the path or reinstall this build."
+                format!("{expected_entry} is missing. Fix the path or reinstall this build.")
             };
             ui.label(RichText::new(message).size(12.0).color(AMBER));
         }
@@ -2534,13 +2565,18 @@ fn draw_options(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: 
     let build_id = build.id.clone();
     let vals: &mut BuildValues = core.settings.builds.entry(build_id.clone()).or_default();
 
-    if !build.options.is_empty() {
+    let visible_options: Vec<&BuildOption> = build
+        .options
+        .iter()
+        .filter(|option| option.supported_on_current_os())
+        .collect();
+    if !visible_options.is_empty() {
         group_title(ui, "Graphics and layer");
         egui::Grid::new("build-options")
             .num_columns(2)
             .spacing([20.0, 10.0])
             .show(ui, |ui| {
-                for option in &build.options {
+                for option in visible_options {
                     draw_option(ui, build, vals, option, state);
                 }
             });
@@ -2563,8 +2599,10 @@ fn draw_options(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: 
             ui.end_row();
             ui.label(RichText::new("Extra env").size(12.0).color(MUTED));
             ui.add_sized(
-                [width, 26.0],
-                TextEdit::singleline(&mut vals.extra_env).hint_text("One KEY=value per line"),
+                [width, 52.0],
+                TextEdit::multiline(&mut vals.extra_env)
+                    .desired_rows(2)
+                    .hint_text("One KEY=value per line"),
             );
             ui.end_row();
             ui.label(RichText::new("PortWatch id").size(12.0).color(MUTED));
@@ -2979,6 +3017,7 @@ fn draw_output(ui: &mut egui::Ui, state: &mut UiState, open_t: f32) {
         || state.updating_build.is_some()
         || state.deleting_build.is_some()
         || state.self_updating
+        || state.fetching_github
         || state.installing_mod.is_some();
     if busy {
         draw_activity_bar(ui);
@@ -3536,16 +3575,24 @@ fn draw_add_build(ctx: &egui::Context, state: &mut UiState) {
                 );
             });
             ui.horizontal(|ui| {
+                let fetch_label = if state.fetching_github {
+                    "Fetching..."
+                } else {
+                    "Fetch from GitHub"
+                };
                 if ui
                     .add_enabled(
-                        !draft.github_url.trim().is_empty(),
-                        egui::Button::new("Fetch from GitHub"),
+                        !state.fetching_github && !draft.github_url.trim().is_empty(),
+                        egui::Button::new(fetch_label),
                     )
                     .clicked()
                 {
                     fetch_github = Some(draft.github_url.trim().to_string());
                 }
-                if ui.button("Choose folder...").clicked() {
+                if ui
+                    .add_enabled(!state.fetching_github, egui::Button::new("Choose folder..."))
+                    .clicked()
+                {
                     pick_folder = true;
                 }
             });

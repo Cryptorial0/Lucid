@@ -79,7 +79,7 @@ settings = {
     "migrated": False,
     "hide_legacy_builds": [],
     "builds": {},
-    "drpc": False,
+    "drpc": True,
     "mangohud": True,
     "mangohud_config": "fps,frametime",
 }

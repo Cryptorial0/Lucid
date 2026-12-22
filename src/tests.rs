@@ -80,10 +80,18 @@ use std::collections::BTreeMap;
 #[test]
 fn expand_handles_home_and_variables() {
     assert_eq!(model::expand("~/x"), model::home_dir().join("x"));
+    assert_eq!(
+        model::expand("~\\Downloads\\Larp"),
+        model::home_dir().join("Downloads").join("Larp")
+    );
     std::env::set_var("VI_LAUNCHER_TEST_VAR", "value");
     assert_eq!(
         model::expand("$VI_LAUNCHER_TEST_VAR/y"),
         std::path::PathBuf::from("value/y")
+    );
+    assert_eq!(
+        model::expand("%VI_LAUNCHER_TEST_VAR%/z"),
+        std::path::PathBuf::from("value/z")
     );
 }
 
@@ -322,7 +330,7 @@ fn environment_has_shared_saves_and_options() {
     let mut options = BTreeMap::new();
     options.insert("LARP_FRAME_RATE".to_string(), Value::String("40".into()));
     options.insert("LARP_AMD_GLASS_PREPASS".to_string(), Value::Bool(false));
-    let env = model::build_environment(
+    let env = model::build_environment_for_os(
         &build,
         &values(options, "LARP_LOOP_SHAPE=1"),
         "/games/GTAVI/",
@@ -330,6 +338,7 @@ fn environment_has_shared_saves_and_options() {
         "/opt/Proton",
         Path::new("/data/vi/saves"),
         Path::new("/data/vi/logs/test.log"),
+        false,
     );
     assert_eq!(env["LARP_LINUX_DATA"], "/data/vi/saves");
     assert_eq!(env["LARP_GAME_EXE"], "/games/GTAVI/");
@@ -527,6 +536,10 @@ fn shell_split_and_join() {
         model::split_args("--stream-budget 8000 \"a b\" 'c d'"),
         vec!["--stream-budget", "8000", "a b", "c d"]
     );
+    assert_eq!(
+        model::split_args_for_os(r#"--log C:\Games\larp.log "C:\Program Files\Mods""#, true),
+        vec!["--log", r"C:\Games\larp.log", r"C:\Program Files\Mods"]
+    );
     assert_eq!(util::shell_quote("simple"), "simple");
     assert_eq!(util::shell_quote("a b"), "'a b'");
     assert_eq!(util::shell_quote("it's"), "'it'\\''s'");
@@ -674,6 +687,9 @@ fn updater_preserved_files() {
 fn update_comparison() {
     assert!(updater::should_update("", "v1"));
     assert!(!updater::should_update("v1", "v1"));
+    assert!(!updater::should_update("0.8.1", "v0.8.1"));
+    assert!(!updater::should_update("v1.3.0", "1.3.0"));
+    assert!(updater::should_update("0.8.1", "v0.8.2"));
     assert!(updater::should_update("v1", "v2"));
     assert!(!updater::should_update("v1", ""));
 }
@@ -930,19 +946,23 @@ fn windows_command_and_environment_match_native_cli() {
     let temp = temp("win-cli");
     let build_dir = temp.path.join("LarpMoreBetter");
     fs::create_dir_all(build_dir.join("bin").join("fsr")).unwrap();
+    fs::create_dir_all(build_dir.join("bin").join("dlss")).unwrap();
+    fs::create_dir_all(build_dir.join("bin").join("shader-replace")).unwrap();
     fs::write(build_dir.join("bin/larp.exe"), b"MZ").unwrap();
     fs::write(
         build_dir.join("bin/fsr/amd_fidelityfx_loader_dx12.dll"),
         b"MZ",
     )
     .unwrap();
+    fs::write(build_dir.join("bin/dlss/nvngx_dlssd.dll"), b"MZ").unwrap();
 
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     let mut lmp = registry
         .builds
-        .into_iter()
+        .iter()
         .find(|b| b.id == "larp-more-better")
-        .unwrap();
+        .unwrap()
+        .clone();
     lmp.path = build_dir.to_string_lossy().into_owned();
 
     let vals = BuildValues::default();
@@ -1010,10 +1030,46 @@ fn windows_command_and_environment_match_native_cli() {
         true,
     );
     assert_eq!(env["LARP_DATA_DIR"], saves.to_string_lossy());
+    assert!(!env.contains_key("LARP_LINUX_DATA"));
+    assert!(!env.contains_key("LARP_LINUX_LOG"));
+    assert!(!env.contains_key("WINEPREFIX"));
+    assert!(!env.contains_key("PROTONPATH"));
     assert_eq!(
         env["LARP_FSR_PATH"],
         build_dir.join("bin").join("fsr").to_string_lossy()
     );
+    assert_eq!(
+        env["LARP_DLSS_PATH"],
+        build_dir.join("bin").join("dlss").to_string_lossy()
+    );
+    assert_eq!(
+        env["LARP_SHADER_REPLACE"],
+        build_dir
+            .join("bin")
+            .join("shader-replace")
+            .to_string_lossy()
+    );
+
+    let larp = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "larp")
+        .unwrap();
+    let larp_win_env = model::build_environment_for_os(
+        larp,
+        &BuildValues::default(),
+        &game_dir.to_string_lossy(),
+        "~/.local/share/larp/pfx",
+        "/opt/proton",
+        &saves,
+        &log,
+        true,
+    );
+    assert!(!larp_win_env.contains_key("LARP_LINUX_DLSS_DIR"));
+    assert!(!larp_win_env.contains_key("LARP_LINUX_GPU"));
+    assert!(!larp_win_env.contains_key("LARP_WINE_NO_SPARSE"));
+    assert!(!larp_win_env.contains_key("WINEPREFIX"));
+    assert!(!larp_win_env.contains_key("PROTONPATH"));
 }
 
 #[test]
@@ -1037,6 +1093,14 @@ fn multi_glob_and_version_fallbacks_work() {
     assert!(!updater::matches_asset_glob(
         glob,
         "LarpMoreBetter-0.7.0-hotfix2-dropin.zip"
+    ));
+    assert!(!updater::matches_asset_glob(
+        glob,
+        "LarpMoreBetter-0.8.1-dropin-from-0.8.0.zip"
+    ));
+    assert!(updater::matches_asset_glob(
+        glob,
+        "LarpMoreBetter-0.8.1.zip"
     ));
     assert!(!updater::matches_asset_glob(
         glob,
@@ -1382,15 +1446,22 @@ fn core_builds_environment_for_each_build() {
     for build in &core.builds {
         let env = core.environment(build);
         let prefix = build.env_prefix();
+        let data_key = if cfg!(windows) {
+            format!("{prefix}_DATA_DIR")
+        } else {
+            format!("{prefix}_LINUX_DATA")
+        };
         assert_eq!(
-            env[&format!("{prefix}_LINUX_DATA")],
+            env[&data_key],
             temp.path.join("data").join("saves").to_string_lossy()
         );
-        let expected_log = std::path::Path::new("logs")
-            .join(format!("{}.log", build.id))
-            .to_string_lossy()
-            .into_owned();
-        assert!(env[&format!("{prefix}_LINUX_LOG")].ends_with(&expected_log));
+        if !cfg!(windows) {
+            let expected_log = std::path::Path::new("logs")
+                .join(format!("{}.log", build.id))
+                .to_string_lossy()
+                .into_owned();
+            assert!(env[&format!("{prefix}_LINUX_LOG")].ends_with(&expected_log));
+        }
         assert!(env.contains_key(&format!("{prefix}_GAME_EXE")));
     }
 }
@@ -1413,12 +1484,18 @@ fn kovak_uses_kovak_environment() {
     assert_eq!(kovak.env_prefix(), "KOVAK");
     assert_eq!(kovak.runner_env.as_deref(), Some("KOVAK_RUNNER"));
     let env = core.environment(kovak);
+    let data_key = if cfg!(windows) {
+        "KOVAK_DATA_DIR"
+    } else {
+        "KOVAK_LINUX_DATA"
+    };
     assert_eq!(
-        env["KOVAK_LINUX_DATA"],
+        env[data_key],
         temp.path.join("data").join("saves").to_string_lossy()
     );
     assert!(env.contains_key("KOVAK_GAME_EXE"));
     assert!(!env.contains_key("LARP_LINUX_DATA"));
+    assert!(!env.contains_key("LARP_DATA_DIR"));
 }
 
 #[test]

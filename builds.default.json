@@ -18,12 +18,12 @@
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-x"},
         {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},
         {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["60", "40", "30", "120", "0"], "default": "60"},
-        {"key": "LARP_LINUX_GPU", "label": "GPU", "type": "env-combo", "values": ["auto", "amd", "nvidia"], "default": "auto"},
+        {"key": "LARP_LINUX_GPU", "label": "GPU", "type": "env-combo", "platforms": ["linux"], "values": ["auto", "amd", "nvidia"], "default": "auto"},
         {"key": "LARP_UPSCALER", "label": "Upscaler", "type": "env-combo", "values": ["", "auto", "dlss", "fsr", "xess"], "default": ""},
         {"key": "LARP_UPSCALER_SCALE", "label": "Upscaler mode", "type": "env-combo", "values": ["", "quality", "balanced", "performance"], "default": ""},
         {"key": "LARP_FRAME_GENERATION", "label": "Frame generation", "type": "env-combo", "values": ["", "2x", "3x", "4x"], "default": ""},
         {"key": "LARP_DISPLAY_MODE", "label": "Borderless fullscreen", "type": "env-check", "on": "borderless", "off": "", "default": true},
-        {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "on": "0", "off": "", "default": true},
+        {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "platforms": ["linux"], "on": "0", "off": "", "default": true},
         {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false}
       ],
       "download": {
@@ -61,7 +61,7 @@
         {"key": "LARP_UPSCALER", "label": "Upscaler", "type": "env-combo", "values": ["", "fsr", "xess"], "default": "fsr"},
         {"key": "LARP_UPSCALER_SCALE", "label": "Upscaler mode", "type": "env-combo", "values": ["", "quality", "balanced", "performance"], "default": ""},
         {"key": "LARP_DISPLAY_MODE", "label": "Borderless fullscreen", "type": "env-check", "on": "borderless", "off": "", "default": true},
-        {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "on": "0", "off": "", "default": true},
+        {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "platforms": ["linux"], "on": "0", "off": "", "default": true},
         {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false},
         {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
       ],
@@ -74,7 +74,8 @@
         "repo": "https://git.gtahub.st/github/iceboerg00--larp-amd",
         "asset_glob": "larp-amd-*.zip",
         "preserve": ["bin/d3d12.dll", "bin/d3d12core.dll", "options.ini", "bindings.ini", "controls.ini"],
-        "clear_cache": ["~/.cache/larp"]
+        "clear_cache": ["~/.cache/larp"],
+        "win_clear_cache": ["%LOCALAPPDATA%/larp/cache"]
       },
       "version": {"file": "BUILD.txt", "regex": "amd-\\d+\\.\\d+\\.\\d+"}
     },
@@ -105,11 +106,11 @@
       ],
       "download": {
         "repo": "larp-more-better/larp-more-better",
-        "asset_glob": "LarpMoreBetter-*.zip|larp-more-better-*universal.zip|!*-dropin.zip"
+        "asset_glob": "LarpMoreBetter-*.zip|larp-more-better-*universal.zip|!*dropin*"
       },
       "update": {
         "repo": "larp-more-better/larp-more-better",
-        "asset_glob": "LarpMoreBetter-*.zip|larp-more-better-*universal.zip|!*-dropin.zip",
+        "asset_glob": "LarpMoreBetter-*.zip|larp-more-better-*universal.zip|!*dropin*",
         "preserve": ["options.ini", "bindings.ini", "env.ini", "game-dir.txt"],
         "clear_cache": []
       },
@@ -127,7 +128,7 @@
       "runner_env": "VODKA_RUNNER",
       "runners": ["proton", "wine"],
       "prefix_default": "~/.local/share/vodka/proton",
-      "win_setup_command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"{build_dir}\\scripts\\get-runtimes.ps1\" -Destination \"{build_dir}\" -Components D3D12,DLSS,Streamline,MFG,FSR,XeSS,SDL3",
+      "win_setup_command": "& '{build_dir}\\scripts\\get-runtimes.ps1' -Destination '{build_dir}' -Components D3D12,DLSS,Streamline,MFG,FSR,XeSS,SDL3",
       "env": {},
       "options": [
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-x"},
@@ -142,7 +143,7 @@
         {"key": "LARP_FRAME_GENERATOR", "label": "Frame generator", "type": "env-combo", "values": ["", "dlss", "fsr", "xess"], "default": ""},
         {"key": "LARP_ULTRAWIDE", "label": "Ultrawide", "type": "env-check", "on": "1", "off": "", "default": false},
         {"key": "LARP_RT", "label": "Ray tracing", "type": "env-combo", "values": ["", "hardware", "off"], "default": ""},
-        {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "on": "0", "off": "", "default": true},
+        {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "platforms": ["linux"], "on": "0", "off": "", "default": true},
         {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false},
         {"key": "LARP_AMD_GLASS_PREPASS", "label": "AMD glass prepass", "type": "env-check", "on": "", "off": "0", "default": true},
         {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
@@ -172,7 +173,7 @@
       "runner_env": "VODKA_RUNNER",
       "runners": ["proton", "wine"],
       "prefix_default": "~/.local/share/vodka/proton",
-      "win_setup_command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"{build_dir}\\scripts\\get-runtimes.ps1\" -Destination \"{build_dir}\" -Components Shaders,D3D12,FSR,XeSS,SDL3",
+      "win_setup_command": "& '{build_dir}\\scripts\\get-runtimes.ps1' -Destination '{build_dir}' -Components Shaders,D3D12,FSR,XeSS,SDL3",
       "env": {},
       "options": [
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-x"},
@@ -188,7 +189,7 @@
         {"key": "LARP_ULTRAWIDE", "label": "Ultrawide", "type": "env-check", "on": "1", "off": "", "default": false},
         {"key": "LARP_RT", "label": "Ray tracing", "type": "env-combo", "values": ["", "hardware", "off"], "default": ""},
         {"key": "LARP_RAIN_FIX", "label": "Rain fix", "type": "env-check", "on": "1", "off": "", "default": false},
-        {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "on": "0", "off": "", "default": true},
+        {"key": "LARP_WINE_NO_SPARSE", "label": "Sparse buffers", "type": "env-check", "platforms": ["linux"], "on": "0", "off": "", "default": true},
         {"key": "LARP_STALL_S", "label": "Stall dump (5 s)", "type": "env-check", "on": "5", "off": "", "default": false},
         {"key": "LARP_AMD_GLASS_PREPASS", "label": "AMD glass prepass", "type": "env-check", "on": "", "off": "0", "default": true},
         {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
@@ -220,7 +221,7 @@
       "runner_env": "KOVAK_RUNNER",
       "runners": ["proton", "wine"],
       "prefix_default": "~/.local/share/kovak/proton",
-      "win_setup_command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"{build_dir}\\scripts\\get-runtimes.ps1\" -Destination \"{build_dir}\" -Components D3D12,DLSS,Streamline,FSR,XeSS,SDL3",
+      "win_setup_command": "& '{build_dir}\\scripts\\get-runtimes.ps1' -Destination '{build_dir}' -Components D3D12,DLSS,Streamline,FSR,XeSS,SDL3",
       "env": {},
       "options": [
         {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["series-x", "series-s"], "default": "series-s"},

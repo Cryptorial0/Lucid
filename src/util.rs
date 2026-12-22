@@ -55,7 +55,55 @@ pub fn format_epoch(secs: i64, fmt: &str) -> String {
 
 #[cfg(windows)]
 pub fn format_epoch(secs: i64, fmt: &str) -> String {
-    // UTC civil calendar breakdown for Windows without extra time crates.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn FileTimeToLocalFileTime(src: *const FileTime, dst: *mut FileTime) -> i32;
+        fn FileTimeToSystemTime(src: *const FileTime, dst: *mut SystemTimeWin) -> i32;
+    }
+    // Windows FILETIME epoch is 1601-01-01 in 100ns ticks (11644473600s before Unix epoch).
+    if let Some(ticks) = secs
+        .checked_add(11_644_473_600)
+        .and_then(|s| u64::try_from(s).ok())
+        .and_then(|s| s.checked_mul(10_000_000))
+    {
+        let utc = FileTime {
+            low: ticks as u32,
+            high: (ticks >> 32) as u32,
+        };
+        let mut local = FileTime { low: 0, high: 0 };
+        let mut st = SystemTimeWin::default();
+        let ok = unsafe {
+            FileTimeToLocalFileTime(&utc, &mut local) != 0
+                && FileTimeToSystemTime(&local, &mut st) != 0
+        };
+        if ok {
+            return fmt
+                .replace("%Y", &format!("{:04}", st.year))
+                .replace("%m", &format!("{:02}", st.month))
+                .replace("%d", &format!("{:02}", st.day))
+                .replace("%H", &format!("{:02}", st.hour))
+                .replace("%M", &format!("{:02}", st.minute))
+                .replace("%S", &format!("{:02}", st.second));
+        }
+    }
+    // Fallback UTC civil calendar breakdown if the timestamp is out of FILETIME range.
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3_600;
@@ -156,13 +204,21 @@ pub fn open_path(path: &Path) -> Result<(), String> {
 #[cfg(windows)]
 pub fn open_path(path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .creation_flags(0x0800_0000)
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("open {}: {err}", path.display()))
+    if path.is_dir() {
+        Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("open {}: {err}", path.display()))
+    } else {
+        Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(path)
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("open {}: {err}", path.display()))
+    }
 }
 
 #[cfg(unix)]
@@ -272,15 +328,54 @@ pub fn notify_error(title: &str, text: &str) {
         .show();
 }
 
+/// Rename a file or directory, retrying briefly on Windows when Defender or
+/// an indexer transiently holds a handle to a freshly written file.
+pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..6 {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 5 =>
+                {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 pub fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(value)
         .map_err(|err| format!("serialize {}: {err}", path.display()))?;
-    let temporary = path.with_extension("json.tmp");
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data.json".to_string());
+    let temporary = path.with_file_name(format!(
+        ".{name}.tmp.{}.{}",
+        std::process::id(),
+        now_nanos()
+    ));
     fs::write(&temporary, text + "\n").map_err(|err| format!("{}: {err}", temporary.display()))?;
-    fs::rename(&temporary, path).map_err(|err| format!("{}: {err}", path.display()))
+    rename_with_retry(&temporary, path).map_err(|err| {
+        let _ = fs::remove_file(&temporary);
+        format!("{}: {err}", path.display())
+    })
 }
 
 /// Temporary directory that removes itself on drop.

@@ -7,7 +7,18 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+fn curl_command() -> Command {
+    let mut cmd = Command::new("curl");
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
 
 pub const SELF_REPO: &str = "Cryptorial0/Lucid";
 
@@ -67,13 +78,17 @@ struct Release {
 }
 
 pub fn should_update(current: &str, tag: &str) -> bool {
-    if tag.trim().is_empty() {
+    let tag = tag.trim();
+    if tag.is_empty() {
         return false;
     }
-    if current.trim().is_empty() {
+    let current = current.trim();
+    if current.is_empty() {
         return true;
     }
-    !current.trim().eq_ignore_ascii_case(tag.trim())
+    let c = current.trim_start_matches(['v', 'V']);
+    let t = tag.trim_start_matches(['v', 'V']);
+    !c.eq_ignore_ascii_case(t)
 }
 
 fn version_parts(text: &str) -> Option<(u64, u64, u64)> {
@@ -254,7 +269,7 @@ fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
     let url = release_api_url(repo)?;
     let temp = util::TempDir::new("api");
     let output = temp.path.join("releases.json");
-    let result = Command::new("curl")
+    let result = curl_command()
         .args(["-sS", "-L", "--max-time", "30", "-A", "lucid", "-o"])
         .arg(&output)
         .args(["-w", "%{http_code}"])
@@ -466,24 +481,7 @@ fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
 pub fn download_extract(asset_url: &str, dest: &Path) -> Result<PathBuf, String> {
     let temp = util::TempDir::new("addbuild");
     let archive = temp.path.join("download.zip");
-    let status = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--retry",
-            "2",
-            "--max-time",
-            "900",
-            "-A",
-            "vi-launcher",
-            "-o",
-        ])
-        .arg(&archive)
-        .arg(asset_url)
-        .status()
-        .map_err(|err| format!("curl is required to add a build: {err}"))?;
-    if !status.success() {
-        return Err(format!("Download failed ({status})"));
-    }
+    download_file(asset_url, &archive, "add a build", "900")?;
 
     let extract_dir = temp.path.join("extracted");
     fs::create_dir_all(&extract_dir).map_err(|err| format!("{}: {err}", extract_dir.display()))?;
@@ -598,10 +596,26 @@ fn copy_tree_over(source: &Path, destination: &Path) -> Result<(), String> {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
             }
+            #[cfg(windows)]
+            if let Ok(meta) = fs::metadata(&target) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&target, perms);
+                }
+            }
             fs::copy(&path, &target).map_err(|err| format!("{}: {err}", target.display()))?;
         } else if file_type.is_symlink() && path.is_file() {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+            }
+            #[cfg(windows)]
+            if let Ok(meta) = fs::metadata(&target) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&target, perms);
+                }
             }
             fs::copy(&path, &target).map_err(|err| format!("{}: {err}", target.display()))?;
         }
@@ -636,24 +650,7 @@ pub fn apply(
 ) -> Result<(), String> {
     let temp = util::TempDir::new("update");
     let archive = temp.path.join("download.zip");
-    let status = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--retry",
-            "2",
-            "--max-time",
-            "900",
-            "-A",
-            "vi-launcher",
-            "-o",
-        ])
-        .arg(&archive)
-        .arg(asset_url)
-        .status()
-        .map_err(|err| format!("curl is required for updates: {err}"))?;
-    if !status.success() {
-        return Err(format!("Download failed ({status})"));
-    }
+    download_file(asset_url, &archive, "update the build", "900")?;
 
     let extract_dir = temp.path.join("extracted");
     fs::create_dir_all(&extract_dir).map_err(|err| format!("{}: {err}", extract_dir.display()))?;
@@ -715,7 +712,7 @@ pub fn apply(
 }
 
 fn download_file(url: &str, dest: &Path, label: &str, max_time: &str) -> Result<(), String> {
-    let status = Command::new("curl")
+    let output = curl_command()
         .args([
             "-fsSL",
             "--retry",
@@ -728,10 +725,14 @@ fn download_file(url: &str, dest: &Path, label: &str, max_time: &str) -> Result<
         ])
         .arg(dest)
         .arg(url)
-        .status()
+        .output()
         .map_err(|err| format!("curl is required to {label}: {err}"))?;
-    if !status.success() {
-        return Err(format!("Download failed ({status})"));
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            return Err(format!("Download failed ({})", output.status));
+        }
+        return Err(format!("Download failed: {stderr}"));
     }
     Ok(())
 }
@@ -980,7 +981,7 @@ fn download_build_with_base(
             return Err(format!("{}: {err}", dest.display()));
         }
     }
-    if let Err(err) = fs::rename(&staging, dest) {
+    if let Err(err) = util::rename_with_retry(&staging, dest) {
         let _ = fs::remove_dir_all(&staging);
         return Err(format!("{}: {err}", dest.display()));
     }
@@ -1021,16 +1022,34 @@ pub fn install_self_binary(staging: &Path, target: &Path) -> Result<(), String> 
             .map_err(|err| format!("{}: {err}", next.display()))?;
     }
     #[cfg(windows)]
-    if target.exists() {
+    let moved_old = if target.exists() {
         let old = target.with_extension("exe.old");
         let _ = fs::remove_file(&old);
-        fs::rename(target, &old).map_err(|err| format!("move running exe: {err}"))?;
-    }
-    fs::rename(&next, target).map_err(|err| {
+        util::rename_with_retry(target, &old).map_err(|err| format!("move running exe: {err}"))?;
+        Some(old)
+    } else {
+        None
+    };
+    util::rename_with_retry(&next, target).map_err(|err| {
         let _ = fs::remove_file(&next);
+        #[cfg(windows)]
+        if let Some(old) = &moved_old {
+            let _ = util::rename_with_retry(old, target);
+        }
         format!("replace {}: {err}", target.display())
     })?;
     Ok(())
+}
+
+/// Remove a leftover `*.exe.old` binary from a prior Windows self-update.
+pub fn cleanup_old_self_binary() {
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        let old = exe.with_extension("exe.old");
+        if old.is_file() {
+            let _ = fs::remove_file(&old);
+        }
+    }
 }
 
 /// Download and install the newer Lucid release, returning the replaced path.

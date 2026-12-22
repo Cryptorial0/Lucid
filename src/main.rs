@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! VI Launcher: one launcher for LARP, LARP-AMD, VODKA and future forks.
 //!
 //! Builds are data. The compiled-in registry plus
@@ -751,24 +753,30 @@ impl App {
                         self.show_alert("Update check failed", err);
                     }
                 },
-                Event::UpdateApplied { build_id, result } => match result {
-                    Ok(tag) => {
-                        if let Some(values) = self.core.settings.builds.get_mut(&build_id) {
-                            values.installed_tag = tag.clone();
+                Event::UpdateApplied { build_id, result } => {
+                    self.ui.updating_build = None;
+                    match result {
+                        Ok(tag) => {
+                            self.core
+                                .settings
+                                .builds
+                                .entry(build_id.clone())
+                                .or_default()
+                                .installed_tag = tag.clone();
+                            let _ = self.core.save_settings();
+                            self.refresh_meta();
+                            self.ui.status = format!("Updated to {tag}");
+                            self.ui
+                                .push_log(format!("[updater] Updated {build_id} to {tag}"));
+                            self.show_alert("Update complete", format!("Updated to {tag}"));
                         }
-                        let _ = self.core.save_settings();
-                        self.refresh_meta();
-                        self.ui.status = format!("Updated to {tag}");
-                        self.ui
-                            .push_log(format!("[updater] Updated {build_id} to {tag}"));
-                        self.show_alert("Update complete", format!("Updated to {tag}"));
+                        Err(err) => {
+                            self.ui.status = "Update failed".to_string();
+                            self.ui.push_log(format!("[updater] {err}"));
+                            self.show_alert("Update failed", err);
+                        }
                     }
-                    Err(err) => {
-                        self.ui.status = "Update failed".to_string();
-                        self.ui.push_log(format!("[updater] {err}"));
-                        self.show_alert("Update failed", err);
-                    }
-                },
+                }
                 Event::BackupDone(result) => match result {
                     Ok(Some(path)) => {
                         let name = path
@@ -811,17 +819,20 @@ impl App {
                 Event::DrpcActive(active) => {
                     self.ui.drpc_active = active;
                 }
-                Event::GithubBuild(result) => match result {
-                    Ok(draft) => {
-                        self.ui.add_build = Some(draft);
-                        self.ui.status = "Fetched build; review and confirm".to_string();
+                Event::GithubBuild(result) => {
+                    self.ui.fetching_github = false;
+                    match result {
+                        Ok(draft) => {
+                            self.ui.add_build = Some(draft);
+                            self.ui.status = "Fetched build; review and confirm".to_string();
+                        }
+                        Err(err) => {
+                            self.ui.status = "GitHub fetch failed".to_string();
+                            self.ui.push_log(format!("[add] {err}"));
+                            self.show_alert("Cannot fetch build", err);
+                        }
                     }
-                    Err(err) => {
-                        self.ui.status = "GitHub fetch failed".to_string();
-                        self.ui.push_log(format!("[add] {err}"));
-                        self.show_alert("Cannot fetch build", err);
-                    }
-                },
+                }
                 Event::PortwatchLoaded(result) => {
                     self.ui.portwatch_loading = false;
                     match result {
@@ -954,9 +965,12 @@ impl App {
                     self.ui.downloading_build = None;
                     match result {
                         Ok(tag) => {
-                            if let Some(values) = self.core.settings.builds.get_mut(&build_id) {
-                                values.installed_tag = tag.clone();
-                            }
+                            self.core
+                                .settings
+                                .builds
+                                .entry(build_id.clone())
+                                .or_default()
+                                .installed_tag = tag.clone();
                             let _ = self.core.save_settings();
                             self.refresh_meta();
                             let name = self
@@ -1205,12 +1219,20 @@ impl App {
             self.show_alert("Busy", "A process is already running.");
             return;
         }
+        if self.ui.downloading_build.is_some() {
+            self.show_alert("Busy", "Wait for the active download to finish.");
+            return;
+        }
         if self.ui.installing_build.is_some() {
             self.show_alert("Busy", "Wait for the current installation to finish.");
             return;
         }
         if self.ui.updating_build.is_some() {
             self.show_alert("Busy", "Wait for the current update to finish.");
+            return;
+        }
+        if self.ui.deleting_build.is_some() {
+            self.show_alert("Busy", "Wait for the current deletion to finish.");
             return;
         }
         let Some(build) = self.core.active_build().cloned() else {
@@ -1254,7 +1276,7 @@ impl App {
         }
         let _ = self.core.save_settings();
 
-        if self.core.settings.backup_before_launch {
+        if !dry && self.core.settings.backup_before_launch {
             match saves::snapshot(&self.core.saves_dir(), &self.core.backups_dir, &build.id) {
                 Ok(Some(archive)) => {
                     let name = archive
@@ -1275,6 +1297,12 @@ impl App {
         } else {
             self.core.command(&build)
         };
+        let build_dir = model::build_path(&build, &values);
+        let run_cwd = if cfg!(windows) && !build.is_native() && build_dir.is_dir() {
+            Some(build_dir)
+        } else {
+            None
+        };
         self.ui.push_log(format!("$ {}", util::shell_join(&cmd)));
         self.ui.status = if dry {
             "Dry run...".to_string()
@@ -1287,13 +1315,15 @@ impl App {
             self.ui.splash = true;
             self.ui.splash_started = Some(Instant::now());
         }
-        if let Err(err) = spawn_run(
+        if let Err(err) = spawn_process(
             cmd,
             env,
+            run_cwd,
             !dry,
             self.tx.clone(),
             self.ctx.clone(),
             self.ui.pid.clone(),
+            Event::RunFinished,
         ) {
             self.ui.running = false;
             self.ui.game_running = false;
@@ -1312,12 +1342,20 @@ impl App {
             self.show_alert("Busy", "A process is already running.");
             return;
         }
+        if self.ui.downloading_build.is_some() {
+            self.show_alert("Busy", "Wait for the active download to finish.");
+            return;
+        }
         if self.ui.installing_build.is_some() {
             self.show_alert("Busy", "Wait for the current installation to finish.");
             return;
         }
         if self.ui.updating_build.is_some() {
             self.show_alert("Busy", "Wait for the current update to finish.");
+            return;
+        }
+        if self.ui.deleting_build.is_some() {
+            self.show_alert("Busy", "Wait for the current deletion to finish.");
             return;
         }
         let Some(build) = self.core.active_build().cloned() else {
@@ -1334,12 +1372,23 @@ impl App {
                 );
                 return;
             }
-            let setup_cmd = raw_cmd.replace("{build_dir}", &build_dir.to_string_lossy());
+            #[cfg(windows)]
+            let dir_sub = build_dir.to_string_lossy().replace('\'', "''");
+            #[cfg(not(windows))]
+            let dir_sub = build_dir.to_string_lossy().into_owned();
+            let setup_cmd = raw_cmd.replace("{build_dir}", &dir_sub);
             self.ui.push_log(format!("$ {setup_cmd}"));
             self.ui.status = format!("Setting up {}...", build.name);
             self.ui.running = true;
             #[cfg(windows)]
-            let argv = vec!["cmd".to_string(), "/C".to_string(), setup_cmd];
+            let argv = vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-Command".to_string(),
+                setup_cmd,
+            ];
             #[cfg(not(windows))]
             let argv = vec!["sh".to_string(), "-c".to_string(), setup_cmd];
             let cwd = if build_dir.is_dir() {
@@ -1899,6 +1948,14 @@ impl App {
             self.show_alert("Busy", "Stop the running process before updating.");
             return;
         }
+        if self.ui.downloading_build.is_some()
+            || self.ui.installing_build.is_some()
+            || self.ui.updating_build.is_some()
+            || self.ui.deleting_build.is_some()
+        {
+            self.show_alert("Busy", "Wait for the current build operation to finish.");
+            return;
+        }
         let values = self.core.values(&build.id);
         let installed = model::build_version(&build, &values);
         let asset_glob = build.update.effective_asset_glob().to_string();
@@ -1933,7 +1990,26 @@ impl App {
     }
 
     fn apply_update(&mut self, info: updater::UpdateInfo) {
-        let Some(build) = self.core.active_build().cloned() else {
+        if self.ui.running
+            || self.ui.downloading_build.is_some()
+            || self.ui.installing_build.is_some()
+            || self.ui.updating_build.is_some()
+            || self.ui.deleting_build.is_some()
+        {
+            self.show_alert("Busy", "Wait for the current build operation to finish.");
+            return;
+        }
+        let Some(build) = self
+            .core
+            .builds
+            .iter()
+            .find(|build| build.id == info.build_id)
+            .cloned()
+        else {
+            self.show_alert(
+                "Build missing",
+                format!("No registry entry for {}.", info.build_id),
+            );
             return;
         };
         let values = self.core.values(&build.id);
@@ -1941,7 +2017,7 @@ impl App {
         let preserve = build.update.preserve.clone();
         let clear_cache: Vec<PathBuf> = build
             .update
-            .clear_cache
+            .effective_clear_cache()
             .iter()
             .map(|path| model::expand(path))
             .collect();
@@ -1949,6 +2025,7 @@ impl App {
         let ctx = self.ctx.clone();
         let build_id = info.build_id.clone();
         let tag = info.tag.clone();
+        self.ui.updating_build = Some(build_id.clone());
         self.ui.status = format!("Downloading {}...", info.asset_name);
         self.ui.push_log(format!(
             "[updater] Downloading {} ({})",
@@ -1973,15 +2050,13 @@ impl App {
         };
         let path = PathBuf::from(&folder);
         let valid = if cfg!(windows) {
-            ["larp.exe", "bin/larp.exe", "vodka.exe", "kovak.exe"]
-                .iter()
-                .any(|exe| path.join(exe).is_file())
+            detect_exe_hint(&path).is_some()
         } else {
             path.join("linux").join("run.sh").is_file()
         };
         if !valid {
             let expected = if cfg!(windows) {
-                "larp.exe / bin\\larp.exe / vodka.exe / kovak.exe"
+                "a .exe in the folder or bin\\"
             } else {
                 "linux/run.sh"
             };
@@ -2004,6 +2079,10 @@ impl App {
     }
 
     fn add_build_from_github(&mut self, url: String) {
+        if self.ui.fetching_github {
+            return;
+        }
+        self.ui.fetching_github = true;
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.ui.status = format!("Fetching {url}...");
@@ -2041,6 +2120,16 @@ impl App {
         entry["name"] = Value::String(name);
         entry["path"] = Value::String(path.to_string_lossy().into_owned());
         entry["order"] = json!((self.core.builds.len() as i64) * 10 + 100);
+        if entry
+            .get("exe_hint")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            if let Some(hint) = detect_exe_hint(&path) {
+                entry["exe_hint"] = Value::String(hint);
+            }
+        }
 
         let overlay_path = self.core.overlay_path();
         let mut overlay = fs::read_to_string(&overlay_path)
@@ -2117,9 +2206,18 @@ impl eframe::App for App {
 }
 
 fn install_fonts(ctx: &egui::Context) {
-    let sans = std::fs::read("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf").ok();
-    let mono = std::fs::read("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf").ok();
-    let mono_bold = std::fs::read("/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf").ok();
+    #[cfg(windows)]
+    let (sans, mono, mono_bold) = (
+        std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").ok(),
+        std::fs::read(r"C:\Windows\Fonts\consola.ttf").ok(),
+        std::fs::read(r"C:\Windows\Fonts\consolab.ttf").ok(),
+    );
+    #[cfg(not(windows))]
+    let (sans, mono, mono_bold) = (
+        std::fs::read("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf").ok(),
+        std::fs::read("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf").ok(),
+        std::fs::read("/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf").ok(),
+    );
     if sans.is_none() && mono.is_none() {
         return;
     }
@@ -2369,6 +2467,40 @@ fn slug(name: &str) -> String {
     }
 }
 
+fn detect_exe_hint(path: &Path) -> Option<String> {
+    for preferred in ["bin/larp.exe", "larp.exe", "vodka.exe", "kovak.exe"] {
+        if path.join(preferred).is_file() {
+            return Some(preferred.to_string());
+        }
+    }
+    for (subdir, prefix) in [(path.to_path_buf(), ""), (path.join("bin"), "bin/")] {
+        let Ok(read_dir) = fs::read_dir(&subdir) else {
+            continue;
+        };
+        let mut exes: Vec<String> = read_dir
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_lowercase();
+                if lower.ends_with(".exe") && !lower.contains("launcher") {
+                    Some(format!("{prefix}{name}"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        exes.sort();
+        if let Some(first) = exes.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
 fn detect_template(path: &Path) -> String {
     let mut names = Vec::new();
     for dir in [path.to_path_buf(), path.join("bin")] {
@@ -2463,9 +2595,7 @@ fn generic_template() -> Value {
             {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo",
              "values": ["60", "40", "30", "120", "0"], "default": "60"},
             {"key": "LARP_DISPLAY_MODE", "label": "Borderless fullscreen",
-             "type": "env-check", "on": "borderless", "off": "", "default": true},
-            {"key": "MANGOHUD", "label": "MangoHud",
-             "type": "env-check", "on": "1", "off": "", "default": true}
+             "type": "env-check", "on": "borderless", "off": "", "default": true}
         ],
         "update": {},
         "version": {}
@@ -2551,6 +2681,7 @@ fn print_env(requested: Option<String>) {
 }
 
 fn main() {
+    updater::cleanup_old_self_binary();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_help();
@@ -2596,6 +2727,7 @@ fn main() {
     );
     if let Err(err) = result {
         eprintln!("lucid: {err}");
+        util::notify_error(APP_NAME, &format!("Failed to start {APP_NAME}: {err}"));
     }
 }
 

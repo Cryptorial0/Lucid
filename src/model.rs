@@ -65,15 +65,23 @@ pub fn data_home() -> PathBuf {
     }
 }
 
-/// Expand `~`, `$VAR`, `${VAR}` the way the Python launcher did.
+/// Expand `~`, `$VAR`, `${VAR}` and `%VAR%`.
 pub fn expand(input: &str) -> PathBuf {
-    let mut text = input.trim().to_string();
-    if text == "~" {
-        text = home_dir().to_string_lossy().into_owned();
-    } else if let Some(rest) = text.strip_prefix("~/") {
-        text = home_dir().join(rest).to_string_lossy().into_owned();
+    let trimmed = input.trim();
+    let expanded = expand_vars(trimmed);
+    if expanded == "~" {
+        return home_dir();
     }
-    PathBuf::from(expand_vars(&text))
+    if let Some(rest) = expanded
+        .strip_prefix("~/")
+        .or_else(|| expanded.strip_prefix("~\\"))
+    {
+        return rest
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty())
+            .fold(home_dir(), |acc, part| acc.join(part));
+    }
+    PathBuf::from(expanded)
 }
 
 fn expand_vars(input: &str) -> String {
@@ -103,6 +111,21 @@ fn expand_vars(input: &str) -> String {
                 }
                 i = end;
                 continue;
+            }
+        } else if chars[i] == '%' && i + 1 < chars.len() {
+            if let Some(end) = chars[i + 1..].iter().position(|c| *c == '%') {
+                if end > 0
+                    && chars[i + 1..i + 1 + end]
+                        .iter()
+                        .all(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
+                    let name: String = chars[i + 1..i + 1 + end].iter().collect();
+                    if let Ok(value) = std::env::var(&name) {
+                        out.push_str(&value);
+                        i += 1 + end + 1;
+                        continue;
+                    }
+                }
             }
         }
         out.push(chars[i]);
@@ -283,6 +306,8 @@ pub struct BuildOption {
     pub label: String,
     #[serde(rename = "type")]
     pub kind: String,
+    /// Supported operating systems (`"linux"`, `"windows"`). Empty means all.
+    pub platforms: Vec<String>,
     pub values: Vec<String>,
     /// Optional display names for `values`, keyed by the stored value.
     pub value_labels: BTreeMap<String, String>,
@@ -291,12 +316,27 @@ pub struct BuildOption {
     pub off: String,
 }
 
+impl BuildOption {
+    pub fn supported_on_os(&self, os: &str) -> bool {
+        self.platforms.is_empty()
+            || self
+                .platforms
+                .iter()
+                .any(|platform| platform.eq_ignore_ascii_case(os))
+    }
+
+    pub fn supported_on_current_os(&self) -> bool {
+        self.supported_on_os(std::env::consts::OS)
+    }
+}
+
 impl Default for BuildOption {
     fn default() -> Self {
         Self {
             key: String::new(),
             label: String::new(),
             kind: "env-text".to_string(),
+            platforms: Vec::new(),
             values: Vec::new(),
             value_labels: BTreeMap::new(),
             default: Value::Null,
@@ -326,6 +366,8 @@ pub struct UpdateSpec {
     pub command: String,
     pub preserve: Vec<String>,
     pub clear_cache: Vec<String>,
+    /// Optional Windows-specific cache directories to clear on update.
+    pub win_clear_cache: Vec<String>,
 }
 
 impl UpdateSpec {
@@ -335,6 +377,17 @@ impl UpdateSpec {
             return self.win_asset_glob.trim();
         }
         self.asset_glob.trim()
+    }
+
+    pub fn effective_clear_cache(&self) -> &[String] {
+        #[cfg(windows)]
+        {
+            return &self.win_clear_cache;
+        }
+        #[cfg(not(windows))]
+        {
+            &self.clear_cache
+        }
     }
 }
 
@@ -593,8 +646,23 @@ pub fn build_missing(build: &Build, values: &BuildValues) -> bool {
     !build_program(build, values).is_file()
 }
 
-fn canonical_or_raw(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+fn normalize_for_compare(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text = resolved.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        text = format!("//{rest}");
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        text = rest.to_string();
+    }
+    text = text.replace('\\', "/");
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    #[cfg(windows)]
+    {
+        text = text.to_lowercase();
+    }
+    text
 }
 
 /// Validate that `build_dir` is safe to delete (not root, home, saves, game
@@ -622,20 +690,21 @@ pub fn validate_delete_target(
             build_dir.display()
         ));
     }
-    let target = canonical_or_raw(build_dir);
+    let target = normalize_for_compare(build_dir);
     let mut protected: Vec<(&str, PathBuf)> = vec![
-        ("home directory", canonical_or_raw(home)),
-        ("saves directory", canonical_or_raw(saves_dir)),
+        ("home directory", home.to_path_buf()),
+        ("saves directory", saves_dir.to_path_buf()),
     ];
     let game_trimmed = game_path.trim();
     if !game_trimmed.is_empty() {
-        protected.push((
-            "game directory",
-            canonical_or_raw(&game_folder(game_trimmed)),
-        ));
+        protected.push(("game directory", game_folder(game_trimmed)));
     }
-    for (label, guard) in protected {
-        if guard.as_os_str().is_empty() {
+    for (label, guard_path) in protected {
+        if guard_path.as_os_str().is_empty() {
+            continue;
+        }
+        let guard = normalize_for_compare(&guard_path);
+        if guard.is_empty() {
             continue;
         }
         if target == guard {
@@ -644,11 +713,16 @@ pub fn validate_delete_target(
                 build_dir.display()
             ));
         }
-        if guard.starts_with(&target) {
+        let prefix = if target.ends_with('/') {
+            target.clone()
+        } else {
+            format!("{target}/")
+        };
+        if guard.starts_with(&prefix) {
             return Err(format!(
                 "Refusing to delete {} because it contains your {label} ({}).",
                 build_dir.display(),
-                guard.display()
+                guard_path.display()
             ));
         }
     }
@@ -676,8 +750,15 @@ pub fn delete_build_files(
                 build_dir.parent().unwrap_or(Path::new(".")).join(raw)
             }
         });
-        std::fs::remove_file(build_dir)
-            .map_err(|err| format!("remove {}: {err}", build_dir.display()))?;
+        #[cfg(windows)]
+        let unlink_result = if build_dir.is_dir() {
+            std::fs::remove_dir(build_dir)
+        } else {
+            std::fs::remove_file(build_dir)
+        };
+        #[cfg(not(windows))]
+        let unlink_result = std::fs::remove_file(build_dir);
+        unlink_result.map_err(|err| format!("remove {}: {err}", build_dir.display()))?;
         removed.push(build_dir.to_path_buf());
         if let Some(target) = symlink_target {
             let in_versions = target
@@ -817,12 +898,23 @@ pub fn build_environment_for_os(
     on_windows: bool,
 ) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let target_os = if on_windows { "windows" } else { "linux" };
 
     for (key, value) in &build.env {
+        if on_windows
+            && (key.contains("_LINUX_")
+                || key.starts_with("WINE")
+                || key.starts_with("PROTON"))
+        {
+            continue;
+        }
         env.insert(key.clone(), expand_if_path(value));
     }
 
     for option in &build.options {
+        if !option.supported_on_os(target_os) {
+            continue;
+        }
         let value = option_value(build, values, option);
         let (key, text) = match option.kind.as_str() {
             "env-check" => {
@@ -848,41 +940,41 @@ pub fn build_environment_for_os(
     }
 
     let saves_str = saves_dir.to_string_lossy().into_owned();
-    env.insert(
-        format!("{}_LINUX_DATA", build.env_prefix()),
-        saves_str.clone(),
-    );
     if on_windows {
         env.insert(format!("{}_DATA_DIR", build.env_prefix()), saves_str);
-    }
-    env.insert(
-        format!("{}_GAME_EXE", build.env_prefix()),
-        game_path.to_string(),
-    );
-    env.insert(
-        format!("{}_LINUX_LOG", build.env_prefix()),
-        log_path.to_string_lossy().into_owned(),
-    );
-    if !prefix.trim().is_empty() {
+        let resolved_game = resolve_windows_game_exe(game_path);
+        env.insert(format!("{}_GAME_EXE", build.env_prefix()), resolved_game);
+    } else {
+        env.insert(format!("{}_LINUX_DATA", build.env_prefix()), saves_str);
         env.insert(
-            "WINEPREFIX".to_string(),
-            expand(prefix).to_string_lossy().into_owned(),
+            format!("{}_GAME_EXE", build.env_prefix()),
+            game_path.to_string(),
         );
-    }
-    if !proton.trim().is_empty() {
         env.insert(
-            "PROTONPATH".to_string(),
-            expand(proton).to_string_lossy().into_owned(),
+            format!("{}_LINUX_LOG", build.env_prefix()),
+            log_path.to_string_lossy().into_owned(),
         );
-    }
-    if let Some(runner_env) = build.runner_env.as_deref() {
-        if !runner_env.trim().is_empty() && !build.runners.is_empty() {
-            let runner = if values.runner.trim().is_empty() {
-                build.runners[0].clone()
-            } else {
-                values.runner.clone()
-            };
-            env.insert(runner_env.to_string(), runner);
+        if !prefix.trim().is_empty() {
+            env.insert(
+                "WINEPREFIX".to_string(),
+                expand(prefix).to_string_lossy().into_owned(),
+            );
+        }
+        if !proton.trim().is_empty() {
+            env.insert(
+                "PROTONPATH".to_string(),
+                expand(proton).to_string_lossy().into_owned(),
+            );
+        }
+        if let Some(runner_env) = build.runner_env.as_deref() {
+            if !runner_env.trim().is_empty() && !build.runners.is_empty() {
+                let runner = if values.runner.trim().is_empty() {
+                    build.runners[0].clone()
+                } else {
+                    values.runner.clone()
+                };
+                env.insert(runner_env.to_string(), runner);
+            }
         }
     }
 
@@ -892,17 +984,32 @@ pub fn build_environment_for_os(
 
     // Builds keep optional runtimes either beside the root exe (VODKA, Kovak)
     // or under `bin/` (LARP, LARP-AMD, LarpMoreBetter). Expose them when
-    // present so DLSS, Streamline, XeSS, FSR and MFG load automatically; an
-    // explicit non-empty value always wins.
+    // present so DLSS, Streamline, XeSS, FSR, MFG and replacement shaders load
+    // automatically; an explicit non-empty value always wins.
     let runtime_root = build_path(build, values);
     if !runtime_root.as_os_str().is_empty() {
         let pfx = build.env_prefix();
-        for (suffix, subdir, marker, points_to_file) in [
-            ("FSR_PATH", "fsr", "amd_fidelityfx_loader_dx12.dll", false),
-            ("DLSS_PATH", "dlss", "nvngx_dlss.dll", false),
-            ("STREAMLINE_DIR", "streamline", "sl.interposer.dll", false),
-            ("XESS_PATH", "xess", "libxess.dll", false),
-            ("MFG_UNLOCKER", "mfg", "MFGUnlocker.dll", true),
+        for (suffix, subdir, markers, points_to_file) in [
+            (
+                "FSR_PATH",
+                "fsr",
+                &["amd_fidelityfx_loader_dx12.dll"][..],
+                false,
+            ),
+            (
+                "DLSS_PATH",
+                "dlss",
+                &["nvngx_dlss.dll", "nvngx_dlssd.dll"][..],
+                false,
+            ),
+            (
+                "STREAMLINE_DIR",
+                "streamline",
+                &["sl.interposer.dll"][..],
+                false,
+            ),
+            ("XESS_PATH", "xess", &["libxess.dll"][..], false),
+            ("MFG_UNLOCKER", "mfg", &["MFGUnlocker.dll"][..], true),
         ] {
             let var = format!("{pfx}_{suffix}");
             let has_value = env
@@ -912,15 +1019,31 @@ pub fn build_environment_for_os(
             if has_value {
                 continue;
             }
-            for candidate_root in [&runtime_root, &runtime_root.join("bin")] {
+            'roots: for candidate_root in [&runtime_root, &runtime_root.join("bin")] {
                 let folder = candidate_root.join(subdir);
-                if folder.join(marker).is_file() {
-                    let target = if points_to_file {
-                        folder.join(marker)
-                    } else {
-                        folder
-                    };
-                    env.insert(var, target.to_string_lossy().into_owned());
+                for marker in markers {
+                    if folder.join(marker).is_file() {
+                        let target = if points_to_file {
+                            folder.join(marker)
+                        } else {
+                            folder
+                        };
+                        env.insert(var, target.to_string_lossy().into_owned());
+                        break 'roots;
+                    }
+                }
+            }
+        }
+        let sr_var = format!("{pfx}_SHADER_REPLACE");
+        let has_sr = env
+            .get(&sr_var)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if !has_sr {
+            for candidate_root in [&runtime_root, &runtime_root.join("bin")] {
+                let folder = candidate_root.join("shader-replace");
+                if folder.is_dir() {
+                    env.insert(sr_var, folder.to_string_lossy().into_owned());
                     break;
                 }
             }
@@ -1132,7 +1255,7 @@ pub fn build_command_for_os(
             }
         }
     }
-    cmd.extend(split_args(extra_args));
+    cmd.extend(split_args_for_os(extra_args, on_windows));
 
     // Title arguments such as -skipToIIS belong after a second `--` so the
     // wrapper and the layer parse their own flags first. If extra_args already
@@ -1156,7 +1279,12 @@ pub fn build_command_for_os(
 }
 
 /// Small shell-like splitter for the free-form "extra args" field.
+/// On Windows, backslashes are preserved as path separators except before `"`.
 pub fn split_args(input: &str) -> Vec<String> {
+    split_args_for_os(input, cfg!(windows))
+}
+
+pub fn split_args_for_os(input: &str, on_windows: bool) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -1168,7 +1296,13 @@ pub fn split_args(input: &str) -> Vec<String> {
                 if c == q {
                     quote = None;
                 } else if c == '\\' && q == '"' {
-                    if let Some(next) = chars.next() {
+                    if on_windows {
+                        if chars.peek() == Some(&'"') {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push(c);
+                        }
+                    } else if let Some(next) = chars.next() {
                         current.push(next);
                     }
                 } else {
@@ -1185,7 +1319,7 @@ pub fn split_args(input: &str) -> Vec<String> {
                 } else if c == '\'' || c == '"' {
                     quote = Some(c);
                     has_token = true;
-                } else if c == '\\' {
+                } else if c == '\\' && !on_windows {
                     if let Some(next) = chars.next() {
                         current.push(next);
                     }

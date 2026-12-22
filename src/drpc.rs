@@ -57,7 +57,7 @@ fn run(
 ) {
     let mut waiting_logged = false;
     while !stop.load(Ordering::Relaxed) {
-        let Some(socket_path) = find_socket() else {
+        let Some((socket_path, stream)) = connect_socket() else {
             if !waiting_logged {
                 let _ = tx.send(Event::Log(
                     "[drpc] Discord is not running; waiting for its IPC socket".to_string(),
@@ -72,8 +72,8 @@ fn run(
             continue;
         };
 
-        match connect_and_set(
-            &socket_path,
+        match handshake_and_set(
+            stream,
             &client_id,
             &details,
             &state_text,
@@ -124,7 +124,7 @@ fn runtime_dir() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn find_socket() -> Option<PathBuf> {
+fn connect_socket() -> Option<(PathBuf, IpcStream)> {
     let runtime = runtime_dir();
     let mut candidates = Vec::new();
     for index in 0..10 {
@@ -142,20 +142,26 @@ fn find_socket() -> Option<PathBuf> {
                 .join(format!("discord-ipc-{index}")),
         );
     }
-    candidates.into_iter().find(|path| path.exists())
+    for path in candidates {
+        if path.exists() {
+            if let Ok(stream) = open_ipc(&path) {
+                return Some((path, stream));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
-fn find_socket() -> Option<PathBuf> {
+fn connect_socket() -> Option<(PathBuf, IpcStream)> {
     for index in 0..10 {
         let pipe = PathBuf::from(format!(r"\\.\pipe\discord-ipc-{index}"));
-        if std::fs::OpenOptions::new()
+        if let Ok(stream) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&pipe)
-            .is_ok()
         {
-            return Some(pipe);
+            return Some((pipe, stream));
         }
     }
     None
@@ -207,15 +213,7 @@ fn open_ipc(socket: &PathBuf) -> Result<IpcStream, String> {
     Ok(stream)
 }
 
-#[cfg(windows)]
-fn open_ipc(socket: &PathBuf) -> Result<IpcStream, String> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(socket)
-        .map_err(|err| format!("connect {}: {err}", socket.display()))
-}
-
+#[cfg(all(unix, test))]
 pub(crate) fn connect_and_set(
     socket: &PathBuf,
     client_id: &str,
@@ -223,7 +221,17 @@ pub(crate) fn connect_and_set(
     state_text: &str,
     activity_pid: u32,
 ) -> Result<IpcStream, String> {
-    let mut stream = open_ipc(socket)?;
+    let stream = open_ipc(socket)?;
+    handshake_and_set(stream, client_id, details, state_text, activity_pid)
+}
+
+fn handshake_and_set(
+    mut stream: IpcStream,
+    client_id: &str,
+    details: &str,
+    state_text: &str,
+    activity_pid: u32,
+) -> Result<IpcStream, String> {
 
     send_frame(
         &mut stream,
