@@ -237,7 +237,11 @@ fn native_command_substitutes_game_and_cli_options() {
         "",
     );
     let program = model::home_dir()
-        .join(".local/share/PengVIn/current/pengvin")
+        .join(".local")
+        .join("share")
+        .join("PengVIn")
+        .join("current")
+        .join("pengvin")
         .to_string_lossy()
         .into_owned();
     assert_eq!(
@@ -345,7 +349,10 @@ fn environment_has_shared_saves_and_options() {
     assert_eq!(
         env["WINEPREFIX"],
         model::home_dir()
-            .join(".local/share/test/pfx")
+            .join(".local")
+            .join("share")
+            .join("test")
+            .join("pfx")
             .to_string_lossy()
     );
     assert_eq!(env["PROTONPATH"], "/opt/Proton");
@@ -356,7 +363,10 @@ fn environment_has_shared_saves_and_options() {
     assert_eq!(
         env["LARP_LINUX_DLSS_DIR"],
         model::home_dir()
-            .join(".local/share/test/dlss")
+            .join(".local")
+            .join("share")
+            .join("test")
+            .join("dlss")
             .to_string_lossy()
     );
     assert_eq!(env["LARP_LINUX_LOG"], "/data/vi/logs/test.log");
@@ -879,7 +889,11 @@ fn default_registry_has_live_release_sources() {
     assert_eq!(pengvin.mods_dir, "~/.local/share/PengVIn/mods");
     assert_eq!(
         model::build_mods_dir(pengvin, &BuildValues::default()),
-        model::home_dir().join(".local/share/PengVIn/mods")
+        model::home_dir()
+            .join(".local")
+            .join("share")
+            .join("PengVIn")
+            .join("mods")
     );
     assert!(pengvin.supported_on_os("linux"));
     assert!(!pengvin.supported_on_os("windows"));
