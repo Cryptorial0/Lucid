@@ -57,7 +57,6 @@ pub enum Event {
     BackupDone(Result<Option<PathBuf>, String>),
     RestoreDone(Result<Option<PathBuf>, String>),
     DrpcActive(bool),
-    GithubBuild(Result<ui::AddBuildDraft, String>),
     PortwatchLoaded(Result<portwatch::LoadResult, String>),
     ModPrepared(Result<portwatch::InstallPlan, String>),
     ModInstalled(Result<portwatch::InstalledMod, String>),
@@ -819,20 +818,6 @@ impl App {
                 Event::DrpcActive(active) => {
                     self.ui.drpc_active = active;
                 }
-                Event::GithubBuild(result) => {
-                    self.ui.fetching_github = false;
-                    match result {
-                        Ok(draft) => {
-                            self.ui.add_build = Some(draft);
-                            self.ui.status = "Fetched build; review and confirm".to_string();
-                        }
-                        Err(err) => {
-                            self.ui.status = "GitHub fetch failed".to_string();
-                            self.ui.push_log(format!("[add] {err}"));
-                            self.show_alert("Cannot fetch build", err);
-                        }
-                    }
-                }
                 Event::PortwatchLoaded(result) => {
                     self.ui.portwatch_loading = false;
                     match result {
@@ -1193,9 +1178,20 @@ impl App {
                     self.stop_drpc();
                 }
             }
+            Action::SkipLauncherToggled(skip) => {
+                if let Some(build) = self.core.active_build().cloned() {
+                    self.core
+                        .settings
+                        .builds
+                        .entry(build.id)
+                        .or_default()
+                        .skip_launcher = skip;
+                    let _ = self.core.save_settings();
+                }
+            }
             Action::AddBuildStart => self.add_build_start(),
             Action::AddBuildPickFolder => self.add_build_pick_folder(),
-            Action::AddFromGithub(url) => self.add_build_from_github(url),
+            Action::SuggestLauncher(url) => self.suggest_launcher_on_github(&url),
             Action::AddBuildConfirm {
                 path,
                 name,
@@ -1239,44 +1235,57 @@ impl App {
             self.show_alert("No build", "No builds in the registry.");
             return;
         };
-        let game = self.core.settings.game_path.trim().to_string();
-        if game.is_empty() {
-            self.show_alert(
-                "Missing game path",
-                format!("Select {GAME_EXE_NAME} or its folder first."),
-            );
-            return;
-        }
         let values = self.core.values(&build.id);
-        let program = model::build_program(&build, &values);
-        if !program.is_file() {
-            if build.download_available() {
-                self.ui.download_prompt = Some(build.id);
+        let gui_launcher_cmd = if !dry && !values.skip_launcher {
+            build.gui_launcher_command_for_os(&values, cfg!(windows))
+        } else {
+            None
+        };
+        let opening_gui_launcher = gui_launcher_cmd
+            .as_ref()
+            .and_then(|c| c.first())
+            .map(|exe| Path::new(exe).is_file())
+            .unwrap_or(false);
+
+        if !opening_gui_launcher {
+            let game = self.core.settings.game_path.trim().to_string();
+            if game.is_empty() {
+                self.show_alert(
+                    "Missing game path",
+                    format!("Select {GAME_EXE_NAME} or its folder first."),
+                );
                 return;
             }
-            if build.install_available() {
-                self.ui.install_prompt = Some(build.id);
+            let program = model::build_program(&build, &values);
+            if !program.is_file() {
+                if build.download_available() {
+                    self.ui.download_prompt = Some(build.id);
+                    return;
+                }
+                if build.install_available() {
+                    self.ui.install_prompt = Some(build.id);
+                    return;
+                }
+                let message = if build.is_native() {
+                    format!(
+                        "{} does not exist.\n\nInstall the runtime or fix the command in {}.",
+                        program.display(),
+                        self.core.overlay_path().display()
+                    )
+                } else {
+                    format!(
+                        "{} does not exist.\n\nFix the path in {} or reinstall the build.",
+                        program.display(),
+                        self.core.overlay_path().display()
+                    )
+                };
+                self.show_alert("Build not found", message);
                 return;
             }
-            let message = if build.is_native() {
-                format!(
-                    "{} does not exist.\n\nInstall the runtime or fix the command in {}.",
-                    program.display(),
-                    self.core.overlay_path().display()
-                )
-            } else {
-                format!(
-                    "{} does not exist.\n\nFix the path in {} or reinstall the build.",
-                    program.display(),
-                    self.core.overlay_path().display()
-                )
-            };
-            self.show_alert("Build not found", message);
-            return;
         }
         let _ = self.core.save_settings();
 
-        if !dry && self.core.settings.backup_before_launch {
+        if !dry && !opening_gui_launcher && self.core.settings.backup_before_launch {
             match saves::snapshot(&self.core.saves_dir(), &self.core.backups_dir, &build.id) {
                 Ok(Some(archive)) => {
                     let name = archive
@@ -1292,11 +1301,14 @@ impl App {
         }
 
         let env = self.core.environment(&build);
-        let cmd = if dry {
+        let cmd = if opening_gui_launcher {
+            gui_launcher_cmd.unwrap_or_default()
+        } else if dry {
             self.core.dry_command(&build)
         } else {
             self.core.command(&build)
         };
+        let is_game = !dry && !opening_gui_launcher;
         let build_dir = model::build_path(&build, &values);
         let run_cwd = if cfg!(windows) && !build.is_native() && build_dir.is_dir() {
             Some(build_dir)
@@ -1306,12 +1318,14 @@ impl App {
         self.ui.push_log(format!("$ {}", util::shell_join(&cmd)));
         self.ui.status = if dry {
             "Dry run...".to_string()
+        } else if opening_gui_launcher {
+            format!("Opening {} launcher", build.name)
         } else {
             format!("Launching {}", build.name)
         };
         self.ui.running = true;
-        self.ui.game_running = !dry;
-        if !dry {
+        self.ui.game_running = is_game;
+        if is_game {
             self.ui.splash = true;
             self.ui.splash_started = Some(Instant::now());
         }
@@ -1319,7 +1333,7 @@ impl App {
             cmd,
             env,
             run_cwd,
-            !dry,
+            is_game,
             self.tx.clone(),
             self.ctx.clone(),
             self.ui.pid.clone(),
@@ -1330,7 +1344,7 @@ impl App {
             self.ui.splash = false;
             self.ui.splash_started = None;
             self.show_alert("Launch failed", err);
-        } else if !dry && self.core.settings.drpc {
+        } else if is_game && self.core.settings.drpc {
             self.start_drpc();
         }
         self.ui.saves_info_pending = false;
@@ -2049,52 +2063,118 @@ impl App {
             return;
         };
         let path = PathBuf::from(&folder);
-        let valid = if cfg!(windows) {
-            detect_exe_hint(&path).is_some()
-        } else {
-            path.join("linux").join("run.sh").is_file()
+        let template = detect_template(&path);
+        let supported = self
+            .core
+            .builds
+            .iter()
+            .find(|b| b.id == template && b.supported_on_current_os())
+            .cloned();
+        let Some(matched) = supported else {
+            let supported_names: Vec<&str> = self
+                .core
+                .builds
+                .iter()
+                .filter(|b| b.supported_on_current_os())
+                .map(|b| b.name.as_str())
+                .collect();
+            self.show_alert(
+                "Unsupported launcher",
+                format!(
+                    "{folder} does not match a supported launcher ({}). Use \"Suggest on GitHub\" to request support for it.",
+                    supported_names.join(", ")
+                ),
+            );
+            return;
         };
-        if !valid {
+        let mut vals = self.core.values(&matched.id);
+        vals.path = folder.clone();
+        let expected_program = model::build_program(&matched, &vals);
+        if !expected_program.is_file() {
             let expected = if cfg!(windows) {
-                "a .exe in the folder or bin\\"
+                if matched.exe_hint.trim().is_empty() {
+                    "larp.exe".to_string()
+                } else {
+                    matched.exe_hint.trim().replace('/', "\\")
+                }
+            } else if matched.is_native() {
+                expected_program
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "launcher binary".to_string())
             } else {
-                "linux/run.sh"
+                "linux/run.sh".to_string()
             };
             self.show_alert(
-                "Not a build",
-                format!("{expected} was not found in {folder}."),
+                "Not a complete build",
+                format!("Detected {}, but {expected} was not found in {folder}.", matched.name),
             );
             return;
         }
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Build".to_string());
-        let template = detect_template(&path);
         let mut draft = ui::AddBuildDraft::empty();
         draft.path = path;
-        draft.name = name;
-        draft.template = template;
+        draft.name = matched.name;
+        draft.template = matched.id;
         self.ui.add_build = Some(draft);
     }
 
-    fn add_build_from_github(&mut self, url: String) {
-        if self.ui.fetching_github {
-            return;
+    fn suggest_launcher_on_github(&mut self, input: &str) {
+        let issue_url = suggest_launcher_issue_url(input);
+        self.ui.status = "Opening GitHub issue...".to_string();
+        self.ui
+            .push_log(format!("[add] Opening launcher suggestion: {issue_url}"));
+        if let Err(err) = util::open_path(Path::new(&issue_url)) {
+            self.show_alert("Cannot open link", err);
         }
-        self.ui.fetching_github = true;
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        self.ui.status = format!("Fetching {url}...");
-        self.ui.push_log(format!("[add] Fetching build from {url}"));
-        std::thread::spawn(move || {
-            let result = github_add(&url);
-            let _ = tx.send(Event::GithubBuild(result));
-            ctx.request_repaint();
-        });
     }
 
     fn add_build_confirm(&mut self, path: PathBuf, name: String, template: String) {
+        let template = template.trim().to_string();
+        if template.is_empty() {
+            self.show_alert(
+                "Unsupported launcher",
+                "Only supported launchers can be added from a folder. Use \"Suggest on GitHub\" to request a new one.",
+            );
+            return;
+        }
+        let Some(base_entry) = model::entry_template(DEFAULT_REGISTRY, &template) else {
+            self.show_alert(
+                "Unsupported launcher",
+                format!("{template} is not in the supported launcher list."),
+            );
+            return;
+        };
+
+        // If the built-in entry is not already installed on disk (or points at
+        // the same folder), configure it directly instead of creating a duplicate.
+        if let Some(existing) = self.core.builds.iter().find(|b| b.id == template).cloned() {
+            let existing_vals = self.core.values(&existing.id);
+            let same_path = model::build_path(&existing, &existing_vals) == path;
+            if model::build_missing(&existing, &existing_vals) || same_path {
+                self.core
+                    .settings
+                    .builds
+                    .entry(template.clone())
+                    .or_default()
+                    .path = path.to_string_lossy().into_owned();
+                self.core
+                    .settings
+                    .hide_legacy_builds
+                    .retain(|id| id != &template);
+                self.core.settings.current_build = template.clone();
+                let _ = self.core.save_settings();
+                self.refresh_meta();
+                self.ui.page = ui::Page::Build;
+                self.ui.status = format!("Linked {} at {}", existing.name, path.display());
+                self.ui.push_log(format!(
+                    "[launcher] Linked {} at {}",
+                    existing.name,
+                    path.display()
+                ));
+                return;
+            }
+        }
+
         let name = if name.trim().is_empty() {
             "Build".to_string()
         } else {
@@ -2108,14 +2188,7 @@ impl App {
             suffix += 1;
         }
 
-        let mut entry = if template.trim().is_empty() {
-            generic_template()
-        } else {
-            model::entry_template(DEFAULT_REGISTRY, &template).unwrap_or_else(generic_template)
-        };
-        if !entry.is_object() {
-            entry = generic_template();
-        }
+        let mut entry = base_entry;
         entry["id"] = Value::String(build_id.clone());
         entry["name"] = Value::String(name);
         entry["path"] = Value::String(path.to_string_lossy().into_owned());
@@ -2161,6 +2234,7 @@ impl App {
         self.core.settings.current_build = build_id.clone();
         let _ = self.core.save_settings();
         self.refresh_meta();
+        self.ui.page = ui::Page::Build;
         self.ui.status = format!("Added build {build_id}");
         self.ui.push_log(format!(
             "[launcher] Added build {build_id} at {}",
@@ -2502,6 +2576,9 @@ fn detect_exe_hint(path: &Path) -> Option<String> {
 }
 
 fn detect_template(path: &Path) -> String {
+    if path.join("pengvin").is_file() {
+        return "pengvin".to_string();
+    }
     let mut names = Vec::new();
     for dir in [path.to_path_buf(), path.join("bin")] {
         if let Ok(read_dir) = fs::read_dir(&dir) {
@@ -2535,6 +2612,39 @@ fn detect_template(path: &Path) -> String {
     String::new()
 }
 
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn suggest_launcher_issue_url(input: &str) -> String {
+    let trimmed = input.trim();
+    let label = parse_github_repo(trimmed).unwrap_or_else(|| trimmed.to_string());
+    let title = if label.is_empty() {
+        "Add launcher support".to_string()
+    } else {
+        format!("Add launcher support: {label}")
+    };
+    let body = format!(
+        "Repository / link: {}\nPlatform: {}\n\nPlease consider adding support for this launcher in Lucid.",
+        if trimmed.is_empty() { "(paste link here)" } else { trimmed },
+        std::env::consts::OS
+    );
+    format!(
+        "https://github.com/{}/issues/new?title={}&body={}",
+        updater::SELF_REPO,
+        percent_encode(&title),
+        percent_encode(&body)
+    )
+}
+
 fn parse_github_repo(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let rest = trimmed
@@ -2553,53 +2663,6 @@ fn parse_github_repo(url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{owner}/{repo}"))
-}
-
-fn github_add(url: &str) -> Result<ui::AddBuildDraft, String> {
-    let repo = parse_github_repo(url).ok_or_else(|| {
-        format!(
-            "Could not parse a GitHub owner/repo from {url}. Paste a link like \
-             https://github.com/owner/repo."
-        )
-    })?;
-    let (tag, asset) = updater::select_zip_asset(&repo)?
-        .ok_or_else(|| format!("No portable .zip release found for {repo}."))?;
-    let repo_name = repo.rsplit('/').next().unwrap_or(&repo).to_string();
-    let dest = model::home_dir()
-        .join("Downloads")
-        .join("Compressed")
-        .join(&repo_name);
-    let path = updater::download_extract(&asset.browser_download_url, &dest)?;
-    let _ = tag;
-    Ok(ui::AddBuildDraft {
-        name: repo_name,
-        template: detect_template(&path),
-        path,
-        github_url: url.to_string(),
-    })
-}
-
-fn generic_template() -> Value {
-    json!({
-        "id": "",
-        "name": "",
-        "order": 50,
-        "path": "",
-        "linux_dir": "linux",
-        "exe_hint": "",
-        "prefix_default": "~/.local/share/vi-launcher/pfx",
-        "env": {},
-        "options": [
-            {"key": "--console", "label": "Console", "type": "arg-combo",
-             "values": ["series-x", "series-s"], "default": "series-x"},
-            {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo",
-             "values": ["60", "40", "30", "120", "0"], "default": "60"},
-            {"key": "LARP_DISPLAY_MODE", "label": "Borderless fullscreen",
-             "type": "env-check", "on": "borderless", "off": "", "default": true}
-        ],
-        "update": {},
-        "version": {}
-    })
 }
 
 #[cfg(unix)]

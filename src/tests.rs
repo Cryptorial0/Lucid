@@ -72,6 +72,7 @@ fn values(options: BTreeMap<String, Value>, extra_env: &str) -> BuildValues {
         extra_env: extra_env.to_string(),
         installed_tag: String::new(),
         portwatch_id: String::new(),
+        skip_launcher: false,
     }
 }
 
@@ -2041,6 +2042,112 @@ fn delete_build_files_handles_pengvin_current_symlink() {
     assert!(fs::symlink_metadata(&current).is_err());
     assert!(!version_dir.exists());
     assert!(pv_saves.join("slot.bin").is_file());
+}
+
+#[test]
+fn gui_launcher_commands_and_default_skip_launcher() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let find = |id: &str| registry.builds.iter().find(|b| b.id == id).unwrap();
+    let default_vals = BuildValues::default();
+    assert!(!default_vals.skip_launcher);
+
+    let pengvin = find("pengvin");
+    assert!(pengvin.has_gui_launcher_for_os(false));
+    assert_eq!(
+        pengvin.gui_launcher_command_for_os(&default_vals, false),
+        Some(vec![
+            model::home_dir()
+                .join(".local")
+                .join("share")
+                .join("PengVIn")
+                .join("current")
+                .join("pengvin")
+                .to_string_lossy()
+                .into_owned(),
+            "gui".to_string(),
+        ])
+    );
+
+    for (id, expected_exe) in [
+        ("larp-more-better", "larp-launcher.exe"),
+        ("vodka", "vodka-launcher.exe"),
+        ("vodka-rdna", "vodka-launcher.exe"),
+        ("kovak", "kovak-launcher.exe"),
+    ] {
+        let build = find(id);
+        assert!(build.has_gui_launcher_for_os(true), "{id}");
+        assert!(!build.has_gui_launcher_for_os(false), "{id}");
+        assert_eq!(
+            build.gui_launcher_command_for_os(&default_vals, true),
+            Some(vec![model::build_path(build, &default_vals)
+                .join(expected_exe)
+                .to_string_lossy()
+                .into_owned()])
+        );
+        assert_eq!(build.gui_launcher_command_for_os(&default_vals, false), None);
+    }
+
+    for id in ["larp", "larp-amd"] {
+        let build = find(id);
+        assert!(!build.has_gui_launcher_for_os(false));
+        assert!(!build.has_gui_launcher_for_os(true));
+        assert_eq!(build.gui_launcher_command_for_os(&default_vals, true), None);
+    }
+}
+
+#[test]
+fn detects_existing_lmb_cache_dir_without_picking_empty_dirs() {
+    let temp = temp("lmb-cache");
+    let build_root = temp.path.join("LarpMoreBetter");
+    let local_data = temp.path.join("LocalAppData");
+    let empty_portable = build_root.join("cache-v080-a");
+    let managed_v07 = local_data.join("larp-more-better").join("cache-v07");
+    let managed_v080 = local_data.join("larp-more-better").join("cache-v080-a");
+    fs::create_dir_all(&empty_portable).unwrap();
+    fs::create_dir_all(&managed_v07).unwrap();
+    fs::write(managed_v07.join("pipeline.bin"), b"ok").unwrap();
+
+    assert_eq!(
+        model::detect_lmb_cache_dir(&build_root, &local_data),
+        Some(managed_v07)
+    );
+
+    fs::create_dir_all(&managed_v080).unwrap();
+    fs::write(managed_v080.join("pipeline.bin"), b"newer").unwrap();
+    assert_eq!(
+        model::detect_lmb_cache_dir(&build_root, &local_data),
+        Some(managed_v080)
+    );
+
+    fs::write(empty_portable.join("pipeline.bin"), b"portable").unwrap();
+    assert_eq!(
+        model::detect_lmb_cache_dir(&build_root, &local_data),
+        Some(empty_portable)
+    );
+}
+
+#[test]
+fn suggest_launcher_issue_url_and_detect_template() {
+    let url = crate::suggest_launcher_issue_url("https://github.com/owner/cool-port");
+    assert!(url.starts_with("https://github.com/Cryptorial0/Lucid/issues/new?title="));
+    assert!(url.contains("owner%2Fcool-port"));
+    assert!(url.contains("https%3A%2F%2Fgithub.com%2Fowner%2Fcool-port"));
+
+    let temp = temp("detect-template");
+    let pv = temp.path.join("PengVIn/current");
+    fs::create_dir_all(&pv).unwrap();
+    fs::write(pv.join("pengvin"), b"bin").unwrap();
+    assert_eq!(crate::detect_template(&pv), "pengvin");
+
+    let lmb = temp.path.join("LarpMoreBetter");
+    fs::create_dir_all(lmb.join("bin")).unwrap();
+    fs::write(lmb.join("bin/larp.exe"), b"MZ").unwrap();
+    assert_eq!(crate::detect_template(&lmb), "larp-more-better");
+
+    let unknown = temp.path.join("RandomApp");
+    fs::create_dir_all(&unknown).unwrap();
+    fs::write(unknown.join("app.exe"), b"MZ").unwrap();
+    assert_eq!(crate::detect_template(&unknown), "");
 }
 
 #[test]

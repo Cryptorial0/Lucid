@@ -167,6 +167,12 @@ pub struct Build {
     /// `{game_exe}` to the selected game path and `{dry_run}` to `--dry-run`
     /// only on dry runs.
     pub command: String,
+    /// Optional command template that opens the build's own GUI launcher
+    /// (for example `pengvin gui`).
+    pub launcher_command: String,
+    /// Optional Windows GUI launcher executable relative to the build folder
+    /// (for example `larp-launcher.exe` or `vodka-launcher.exe`).
+    pub win_launcher_exe: String,
     pub env_prefix: String,
     pub prefix_default: String,
     /// Build id in the PortWatch VI community data, for mods and Lab stats.
@@ -210,6 +216,8 @@ impl Default for Build {
             linux_dir: "linux".to_string(),
             exe_hint: String::new(),
             command: String::new(),
+            launcher_command: String::new(),
+            win_launcher_exe: String::new(),
             env_prefix: "LARP".to_string(),
             prefix_default: String::new(),
             portwatch: String::new(),
@@ -273,6 +281,47 @@ impl Build {
         {
             self.setup_command.trim()
         }
+    }
+
+    /// True when the build ships its own GUI launcher on the current OS.
+    pub fn has_gui_launcher(&self) -> bool {
+        self.has_gui_launcher_for_os(cfg!(windows))
+    }
+
+    pub fn has_gui_launcher_for_os(&self, on_windows: bool) -> bool {
+        if !self.launcher_command.trim().is_empty() {
+            return true;
+        }
+        on_windows && !self.win_launcher_exe.trim().is_empty()
+    }
+
+    /// Resolve the command to open the build's own GUI launcher, if configured
+    /// for the target OS.
+    pub fn gui_launcher_command_for_os(
+        &self,
+        values: &BuildValues,
+        on_windows: bool,
+    ) -> Option<Vec<String>> {
+        if !self.launcher_command.trim().is_empty() {
+            let mut cmd = split_args_for_os(&self.launcher_command, on_windows);
+            if let Some(first) = cmd.first_mut() {
+                *first = expand(first).to_string_lossy().into_owned();
+            }
+            if !cmd.is_empty() {
+                return Some(cmd);
+            }
+        }
+        if on_windows && !self.win_launcher_exe.trim().is_empty() {
+            let root = build_path(self, values);
+            let exe = self
+                .win_launcher_exe
+                .trim()
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty())
+                .fold(root, |acc, part| acc.join(part));
+            return Some(vec![exe.to_string_lossy().into_owned()]);
+        }
+        None
     }
 
     /// True when the registry entry has a release source for fresh installs.
@@ -440,6 +489,9 @@ pub struct BuildValues {
     pub installed_tag: String,
     /// Per-machine override for the PortWatch VI build id.
     pub portwatch_id: String,
+    /// When true, Play launches the game directly instead of opening the
+    /// build's own GUI launcher.
+    pub skip_launcher: bool,
 }
 
 /// PortWatch build id for a build, preferring the per-machine override.
@@ -1050,8 +1102,51 @@ pub fn build_environment_for_os(
         }
     }
 
+    // Reuse an existing LarpMoreBetter managed or portable shader cache when
+    // launching bin/larp.exe directly so shaders do not recompile in the bare
+    // default %LOCALAPPDATA%\larp\cache directory.
+    if on_windows && build.id == "larp-more-better" {
+        let has_cache_dir = env
+            .get("LARP_CACHE_DIR")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if !has_cache_dir {
+            if let Some(cache_dir) = detect_lmb_cache_dir(&runtime_root, &data_home()) {
+                env.insert(
+                    "LARP_CACHE_DIR".to_string(),
+                    cache_dir.to_string_lossy().into_owned(),
+                );
+            }
+        }
+    }
+
     env.retain(|_, value| !value.is_empty());
     env
+}
+
+pub fn detect_lmb_cache_dir(build_root: &Path, local_data: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if !build_root.as_os_str().is_empty() {
+        for rel in ["cache-v080-a", "cache-v07", "cache-v06", "cache"] {
+            candidates.push(build_root.join(rel));
+        }
+    }
+    if !local_data.as_os_str().is_empty() {
+        for rel in [
+            ["larp-more-better", "cache-v080-a"],
+            ["larp-more-better", "cache-v07"],
+            ["larp-more-better", "cache-v06"],
+            ["larp-epoch3-frontier", "cache-v06"],
+        ] {
+            candidates.push(local_data.join(rel[0]).join(rel[1]));
+        }
+    }
+    candidates.into_iter().find(|dir| {
+        dir.is_dir()
+            && std::fs::read_dir(dir)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false)
+    })
 }
 
 #[cfg(test)]

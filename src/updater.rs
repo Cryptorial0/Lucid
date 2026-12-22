@@ -353,49 +353,6 @@ pub fn check(repo: &str, asset_glob: &str) -> Result<Option<(String, Asset)>, St
     Ok(select_from_releases(&releases, asset_glob))
 }
 
-/// Pick the newest portable ZIP from the newest release, for adding a build
-/// from a GitHub link. Stable releases are preferred over prereleases.
-pub fn select_zip_asset(repo: &str) -> Result<Option<(String, Asset)>, String> {
-    let releases = fetch_releases(repo)?;
-    for stable_only in [true, false] {
-        for release in &releases {
-            if stable_only && release.prerelease {
-                continue;
-            }
-            if let Some(asset) = best_zip_asset(&release.assets) {
-                return Ok(Some((release.tag_name.clone(), asset.clone())));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn best_zip_asset(assets: &[Asset]) -> Option<&Asset> {
-    let mut best: Option<(&Asset, i32)> = None;
-    for asset in assets {
-        let name = asset.name.to_lowercase();
-        if name.contains("source") || name.contains("sha256") || name.contains("checksum") {
-            continue;
-        }
-        if !name.ends_with(".zip") {
-            continue;
-        }
-        let mut score = 0;
-        if name.contains("win64") {
-            score += 3;
-        } else if name.contains("linux") {
-            score += 2;
-        }
-        if name.contains("portable") {
-            score += 1;
-        }
-        if best.map(|(_, s)| score > s).unwrap_or(true) {
-            best = Some((asset, score));
-        }
-    }
-    best.map(|(asset, _)| asset)
-}
-
 /// Find the folder inside an extracted archive that holds `linux/run.sh`.
 #[cfg(unix)]
 fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
@@ -475,27 +432,6 @@ fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
         "The archive has no .exe inside it (checked {}).",
         extract_dir.display()
     ))
-}
-
-/// Download a release ZIP and extract its build into `dest`, returning `dest`.
-pub fn download_extract(asset_url: &str, dest: &Path) -> Result<PathBuf, String> {
-    let temp = util::TempDir::new("addbuild");
-    let archive = temp.path.join("download.zip");
-    download_file(asset_url, &archive, "add a build", "900")?;
-
-    let extract_dir = temp.path.join("extracted");
-    fs::create_dir_all(&extract_dir).map_err(|err| format!("{}: {err}", extract_dir.display()))?;
-    let file = File::open(&archive).map_err(|err| format!("{}: {err}", archive.display()))?;
-    let mut zip =
-        zip::ZipArchive::new(file).map_err(|err| format!("open {}: {err}", archive.display()))?;
-    zip.extract(&extract_dir)
-        .map_err(|err| format!("extract {}: {err}", archive.display()))?;
-
-    let root = find_build_root(&extract_dir)?;
-    fs::create_dir_all(dest).map_err(|err| format!("{}: {err}", dest.display()))?;
-    copy_tree_over(&root, dest)?;
-    set_sh_exec_bits(dest);
-    Ok(dest.to_path_buf())
 }
 
 /// Make `linux/*.sh` executable after an extract, matching the updater.

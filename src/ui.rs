@@ -165,9 +165,10 @@ pub enum Action {
     BrowseProton,
     BrowseOption(String),
     DrpcToggled(bool),
+    SkipLauncherToggled(bool),
     AddBuildStart,
     AddBuildPickFolder,
-    AddFromGithub(String),
+    SuggestLauncher(String),
     AddBuildConfirm {
         path: PathBuf,
         name: String,
@@ -218,7 +219,6 @@ pub struct UiState {
     pub delete_prompt: Option<String>,
     pub delete_remove_entry: bool,
     pub deleting_build: Option<String>,
-    pub fetching_github: bool,
     pub add_build: Option<AddBuildDraft>,
     pub saves_info: Option<String>,
     pub saves_info_pending: bool,
@@ -275,7 +275,6 @@ impl UiState {
             delete_prompt: None,
             delete_remove_entry: false,
             deleting_build: None,
-            fetching_github: false,
             add_build: None,
             saves_info: None,
             saves_info_pending: false,
@@ -656,7 +655,6 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
         || state.updating_build.is_some()
         || state.deleting_build.is_some()
         || state.self_updating
-        || state.fetching_github
         || state.installing_mod.is_some();
     let drawer_height =
         24.0 + if busy_bar { 10.0 } else { 0.0 } + if log_t > 0.001 { 196.0 * log_t } else { 0.0 };
@@ -2379,6 +2377,46 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
     let meta = state.meta.clone();
     let vals: &mut BuildValues = core.settings.builds.entry(build_id.clone()).or_default();
 
+    if build.has_gui_launcher() {
+        let mut skip_launcher = vals.skip_launcher;
+        egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                group_title(ui, "Launcher");
+                if ui
+                    .checkbox(
+                        &mut skip_launcher,
+                        RichText::new("Skip built-in launcher")
+                            .size(13.0)
+                            .color(TEXT),
+                    )
+                    .changed()
+                {
+                    vals.skip_launcher = skip_launcher;
+                    state
+                        .actions
+                        .push(Action::SkipLauncherToggled(skip_launcher));
+                }
+                ui.label(
+                    RichText::new(if skip_launcher {
+                        format!(
+                            "Play launches the game directly using Lucid's options for {}.",
+                            build.name
+                        )
+                    } else {
+                        format!("Play opens {}'s built-in GUI launcher.", build.name)
+                    })
+                    .size(11.5)
+                    .color(MUTED),
+                );
+            });
+        ui.add_space(10.0);
+    }
+
     if !build.is_native() && !cfg!(windows) {
         egui::Frame::new()
             .fill(SURFACE)
@@ -3017,7 +3055,6 @@ fn draw_output(ui: &mut egui::Ui, state: &mut UiState, open_t: f32) {
         || state.updating_build.is_some()
         || state.deleting_build.is_some()
         || state.self_updating
-        || state.fetching_github
         || state.installing_mod.is_some();
     if busy {
         draw_activity_bar(ui);
@@ -3557,63 +3594,62 @@ fn draw_add_build(ctx: &egui::Context, state: &mut UiState) {
     let mut confirm = false;
     let mut cancel = false;
     let mut pick_folder = false;
-    let mut fetch_github: Option<String> = None;
+    let mut suggest_url: Option<String> = None;
     let has_path = !draft.path.as_os_str().is_empty();
     egui::Window::new("Add build")
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.label("Add a launcher from a GitHub release or a local folder.");
+            ui.set_min_width(390.0);
+            ui.label("Link an already-installed folder for a supported launcher.");
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("GitHub:");
-                ui.add_sized(
-                    [280.0, 24.0],
-                    TextEdit::singleline(&mut draft.github_url)
-                        .hint_text("https://github.com/owner/repo"),
-                );
-            });
-            ui.horizontal(|ui| {
-                let fetch_label = if state.fetching_github {
-                    "Fetching..."
-                } else {
-                    "Fetch from GitHub"
-                };
-                if ui
-                    .add_enabled(
-                        !state.fetching_github && !draft.github_url.trim().is_empty(),
-                        egui::Button::new(fetch_label),
-                    )
-                    .clicked()
-                {
-                    fetch_github = Some(draft.github_url.trim().to_string());
-                }
-                if ui
-                    .add_enabled(!state.fetching_github, egui::Button::new("Choose folder..."))
-                    .clicked()
-                {
-                    pick_folder = true;
-                }
-            });
+            if ui.button("Choose folder...").clicked() {
+                pick_folder = true;
+            }
             if has_path {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);
                 ui.label(format!("Folder: {}", draft.path.display()));
-                ui.label(format!(
-                    "Template: {}",
-                    if draft.template.is_empty() {
-                        "generic"
-                    } else {
-                        &draft.template
-                    }
-                ));
+                ui.label(format!("Launcher: {}", draft.template));
                 ui.horizontal(|ui| {
                     ui.label("Display name:");
                     ui.text_edit_singleline(&mut draft.name);
                 });
             }
+            ui.add_space(10.0);
+            hairline(ui);
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Suggest a launcher")
+                    .size(12.5)
+                    .color(TEXT),
+            );
+            ui.label(
+                RichText::new(
+                    "Open a GitHub issue on Lucid to request support for another launcher.",
+                )
+                .size(11.5)
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [260.0, 24.0],
+                    TextEdit::singleline(&mut draft.github_url)
+                        .hint_text("https://github.com/owner/repo"),
+                );
+                if ui
+                    .add_enabled(
+                        !draft.github_url.trim().is_empty(),
+                        egui::Button::new("Suggest on GitHub"),
+                    )
+                    .clicked()
+                {
+                    suggest_url = Some(draft.github_url.trim().to_string());
+                }
+            });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if has_path
@@ -3628,8 +3664,8 @@ fn draw_add_build(ctx: &egui::Context, state: &mut UiState) {
                 }
             });
         });
-    if let Some(url) = fetch_github {
-        state.actions.push(Action::AddFromGithub(url));
+    if let Some(url) = suggest_url {
+        state.actions.push(Action::SuggestLauncher(url));
     }
     if pick_folder {
         state.actions.push(Action::AddBuildPickFolder);
