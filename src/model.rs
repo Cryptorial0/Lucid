@@ -547,6 +547,7 @@ pub struct Settings {
     pub mangohud: bool,
     pub mangohud_config: String,
     pub auto_launch: bool,
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -568,6 +569,7 @@ impl Default for Settings {
             mangohud: true,
             mangohud_config: "fps,frametime".to_string(),
             auto_launch: false,
+            auto_update: true,
         }
     }
 }

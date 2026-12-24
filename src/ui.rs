@@ -144,6 +144,7 @@ pub enum Action {
     ApplyUpdate(UpdateInfo),
     CheckSelfUpdate,
     ApplySelfUpdate(SelfUpdateInfo),
+    AutoUpdateToggled(bool),
     RestartSelf,
     DownloadBuild {
         build_id: String,
@@ -215,6 +216,7 @@ pub struct UiState {
     pub self_updating: bool,
     pub self_update_installed: Option<String>,
     pub self_update_target: Option<PathBuf>,
+    pub system_profile: Option<crate::sysinfo::SystemProfile>,
     pub download_prompt: Option<String>,
     pub downloading_build: Option<String>,
     pub install_prompt: Option<String>,
@@ -273,6 +275,7 @@ impl UiState {
             self_updating: false,
             self_update_installed: None,
             self_update_target: None,
+            system_profile: None,
             download_prompt: None,
             downloading_build: None,
             install_prompt: None,
@@ -1536,6 +1539,13 @@ fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
         });
     });
 
+    if let Some(profile) = state.system_profile.clone() {
+        if let Some(rec) = crate::sysinfo::recommend_build(&profile, &core.builds) {
+            ui.add_space(10.0);
+            draw_recommendation_card(ui, &profile, &rec, state);
+        }
+    }
+
     let Some(snapshot) = state.portwatch.clone() else {
         ui.add_space(6.0);
         if state.portwatch_loading {
@@ -1670,6 +1680,62 @@ fn milestone_label(reached: &str) -> String {
         Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
         None => "Tracked".to_string(),
     }
+}
+
+fn draw_recommendation_card(
+    ui: &mut egui::Ui,
+    profile: &crate::sysinfo::SystemProfile,
+    rec: &crate::sysinfo::BuildRecommendation,
+    state: &mut UiState,
+) {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "RECOMMENDED FOR THIS PC  ·  {}",
+                        profile.summary_line()
+                    ))
+                    .size(10.5)
+                    .color(MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("Open {}", rec.build_name))
+                                    .color(Color32::from_rgb(24, 16, 14))
+                                    .strong(),
+                            )
+                            .fill(ACCENT)
+                            .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        state.page = Page::Build;
+                        state.tab = Tab::Play;
+                        state.actions.push(Action::SwitchBuild(rec.build_id.clone()));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&rec.build_name).size(16.0).color(TEXT).strong());
+                if let Some(alt) = &rec.runner_up {
+                    ui.label(
+                        RichText::new(format!("Runner-up: {alt}"))
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                }
+            });
+            ui.label(RichText::new(&rec.reason).size(12.0).color(MUTED));
+        });
 }
 
 fn draw_overall_progress(
@@ -2724,6 +2790,7 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     let mut backup_before = core.settings.backup_before_launch;
     let mut saves_dir = core.settings.saves_dir.clone();
     let mut auto_launch = core.settings.auto_launch;
+    let mut auto_update = core.settings.auto_update;
     let mut default_build = core.settings.current_build.clone();
     let mut hidden = core.settings.hide_legacy_builds.clone();
 
@@ -2900,10 +2967,24 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 .color(SUCCESS),
         );
     }
-    ui.label(
-        RichText::new(
-            "Lucid checks Cryptorial0/Lucid for a newer release on startup and asks before replacing itself.",
+    ui.add_space(6.0);
+    if ui
+        .checkbox(
+            &mut auto_update,
+            RichText::new("Auto-update on launch")
+                .size(13.0)
+                .color(TEXT),
         )
+        .changed()
+    {
+        state.actions.push(Action::AutoUpdateToggled(auto_update));
+    }
+    ui.label(
+        RichText::new(if auto_update {
+            "Downloads and installs updates automatically on startup, then asks whether to restart now or later."
+        } else {
+            "Checks for updates on startup and asks before downloading or installing."
+        })
         .size(11.5)
         .color(MUTED),
     );
@@ -2920,6 +3001,7 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
     core.settings.game_path = game_path;
     core.settings.saves_dir = saves_dir;
     core.settings.auto_launch = auto_launch;
+    core.settings.auto_update = auto_update;
     if default_build != core.settings.current_build {
         state.actions.push(Action::SwitchBuild(default_build));
     }

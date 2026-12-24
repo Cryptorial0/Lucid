@@ -13,6 +13,7 @@ mod drpc;
 mod model;
 mod portwatch;
 mod saves;
+mod sysinfo;
 mod ui;
 mod updater;
 mod util;
@@ -69,6 +70,7 @@ pub enum Event {
         tag: String,
         result: Result<PathBuf, String>,
     },
+    SystemProfileLoaded(sysinfo::SystemProfile),
     BuildDownloaded {
         build_id: String,
         result: Result<String, String>,
@@ -521,6 +523,7 @@ impl App {
             .collect();
         app.ui
             .push_log(format!("[launcher] Builds: {}", names.join(", ")));
+        app.load_system_profile();
         app.check_lucid_update(false);
         app
     }
@@ -953,8 +956,13 @@ impl App {
                             "[updater] Lucid {} is available (installed {})",
                             info.tag, info.installed
                         ));
-                        self.ui.status = format!("Lucid {} is available", info.tag);
-                        self.ui.pending_self_update = Some(info);
+                        if !manual && self.core.settings.auto_update {
+                            self.ui.status = format!("Auto-updating Lucid to {}...", info.tag);
+                            self.apply_lucid_update(info);
+                        } else {
+                            self.ui.status = format!("Lucid {} is available", info.tag);
+                            self.ui.pending_self_update = Some(info);
+                        }
                     }
                     Ok(None) => {
                         let version = updater::self_version();
@@ -1004,6 +1012,11 @@ impl App {
                             self.show_alert("Lucid update failed", err);
                         }
                     }
+                }
+                Event::SystemProfileLoaded(profile) => {
+                    self.ui
+                        .push_log(format!("[system] Detected {}", profile.summary_line()));
+                    self.ui.system_profile = Some(profile);
                 }
                 Event::BuildDownloaded { build_id, result } => {
                     self.ui.downloading_build = None;
@@ -1212,6 +1225,10 @@ impl App {
             Action::ApplyUpdate(info) => self.apply_update(info),
             Action::CheckSelfUpdate => self.check_lucid_update(true),
             Action::ApplySelfUpdate(info) => self.apply_lucid_update(info),
+            Action::AutoUpdateToggled(enabled) => {
+                self.core.settings.auto_update = enabled;
+                let _ = self.core.save_settings();
+            }
             Action::RestartSelf => self.restart_self(),
             Action::DownloadBuild { build_id } => self.download_build_by_id(&build_id),
             Action::InstallBuild { build_id } => self.install_build_by_id(&build_id),
@@ -2046,6 +2063,16 @@ impl App {
         std::thread::spawn(move || {
             let result = updater::check_self();
             let _ = tx.send(Event::SelfUpdateChecked { manual, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn load_system_profile(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let profile = sysinfo::detect();
+            let _ = tx.send(Event::SystemProfileLoaded(profile));
             ctx.request_repaint();
         });
     }

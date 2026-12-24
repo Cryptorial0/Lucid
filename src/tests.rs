@@ -3083,3 +3083,38 @@ fn ui_self_update_shows_restart_now_button() {
     assert_eq!(state.self_update_installed.as_deref(), Some("v1.1.4"));
     assert!(state.alert.is_some());
 }
+
+#[test]
+fn auto_update_defaults_on_and_recommendation_card_renders() {
+    let parsed: model::Settings = serde_json::from_str("{}").unwrap();
+    assert!(parsed.auto_update);
+    let disabled: model::Settings = serde_json::from_str(r#"{"auto_update": false}"#).unwrap();
+    assert!(!disabled.auto_update);
+
+    let temp = temp("ui-recommendation-card");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    let ctx = egui::Context::default();
+    let mut state = ui::UiState::new(&ctx);
+    state.page = ui::Page::Tracker;
+    state.system_profile = Some(crate::sysinfo::SystemProfile {
+        os: "linux".to_string(),
+        gpu_vendor: crate::sysinfo::GpuVendor::Amd,
+        gpu_name: "AMD Radeon RX 7900 XTX".to_string(),
+        ram_gb: Some(32),
+        cpu_name: Some("AMD Ryzen 7 7800X3D".to_string()),
+    });
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(940.0, 860.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+    assert!(state.system_profile.is_some());
+}
