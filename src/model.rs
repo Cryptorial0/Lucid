@@ -173,6 +173,18 @@ pub struct Build {
     /// Optional Windows GUI launcher executable relative to the build folder
     /// (for example `larp-launcher.exe` or `vodka-launcher.exe`).
     pub win_launcher_exe: String,
+    /// Optional Windows AOT-compiled title executable relative to the build
+    /// folder (for example `bin/larp.exe` generated on first run by
+    /// `LarpSandwich.exe`), invoked directly without `run <game_exe> --execute`
+    /// when `Skip built-in launcher` is enabled.
+    pub win_game_exe: String,
+    /// Save-data layout on Windows:
+    /// `""` passes Lucid's shared `saves_dir` directly, `"portable"` uses
+    /// `<build_dir>/data`, and `"isolated"` uses `<saves_parent>/build-data/<id>`.
+    /// For `"portable"` and `"isolated"`, only `<title_id>/{saves,storage,profiles}`
+    /// are linked to Lucid's shared saves directory so per-build `settings.ini`
+    /// stays isolated.
+    pub data_mode: String,
     pub env_prefix: String,
     pub prefix_default: String,
     /// Build id in the PortWatch VI community data, for mods and Lab stats.
@@ -218,6 +230,8 @@ impl Default for Build {
             command: String::new(),
             launcher_command: String::new(),
             win_launcher_exe: String::new(),
+            win_game_exe: String::new(),
+            data_mode: String::new(),
             env_prefix: "LARP".to_string(),
             prefix_default: String::new(),
             portwatch: String::new(),
@@ -421,8 +435,11 @@ pub struct UpdateSpec {
 
 impl UpdateSpec {
     pub fn effective_asset_glob(&self) -> &str {
-        #[cfg(windows)]
-        if !self.win_asset_glob.trim().is_empty() {
+        self.effective_asset_glob_for_os(cfg!(windows))
+    }
+
+    pub fn effective_asset_glob_for_os(&self, on_windows: bool) -> &str {
+        if on_windows && !self.win_asset_glob.trim().is_empty() {
             return self.win_asset_glob.trim();
         }
         self.asset_glob.trim()
@@ -459,8 +476,11 @@ pub struct DownloadSpec {
 
 impl DownloadSpec {
     pub fn effective_asset_glob(&self) -> &str {
-        #[cfg(windows)]
-        if !self.win_asset_glob.trim().is_empty() {
+        self.effective_asset_glob_for_os(cfg!(windows))
+    }
+
+    pub fn effective_asset_glob_for_os(&self, on_windows: bool) -> &str {
+        if on_windows && !self.win_asset_glob.trim().is_empty() {
             return self.win_asset_glob.trim();
         }
         self.asset_glob.trim()
@@ -659,6 +679,46 @@ pub fn game_folder(game_path: &str) -> PathBuf {
     }
 }
 
+pub fn build_win_game_program(build: &Build, values: &BuildValues) -> Option<PathBuf> {
+    let exe = build.win_game_exe.trim();
+    if exe.is_empty() {
+        return None;
+    }
+    let root = build_path(build, values);
+    let path = exe
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .fold(root, |acc, part| acc.join(part));
+    Some(path)
+}
+
+pub fn effective_build_data_dir(
+    build: &Build,
+    values: &BuildValues,
+    saves_dir: &Path,
+    on_windows: bool,
+) -> PathBuf {
+    if on_windows {
+        match build.data_mode.trim() {
+            "portable" => {
+                let root = build_path(build, values);
+                if !root.as_os_str().is_empty() {
+                    return root.join("data");
+                }
+            }
+            "isolated" => {
+                let base = saves_dir
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(saves_dir);
+                return base.join("build-data").join(&build.id);
+            }
+            _ => {}
+        }
+    }
+    saves_dir.to_path_buf()
+}
+
 pub fn build_program_for_os(build: &Build, values: &BuildValues, on_windows: bool) -> PathBuf {
     if build.is_native() {
         if let Some(first) = split_args(&build.command).first() {
@@ -828,6 +888,7 @@ pub fn delete_build_files(
             }
         }
     } else {
+        crate::saves::unlink_junctions_under(build_dir);
         std::fs::remove_dir_all(build_dir)
             .map_err(|err| format!("remove {}: {err}", build_dir.display()))?;
         removed.push(build_dir.to_path_buf());
@@ -993,9 +1054,26 @@ pub fn build_environment_for_os(
 
     let saves_str = saves_dir.to_string_lossy().into_owned();
     if on_windows {
-        env.insert(format!("{}_DATA_DIR", build.env_prefix()), saves_str);
+        let win_data_dir = effective_build_data_dir(build, values, saves_dir, true);
+        env.insert(
+            format!("{}_DATA_DIR", build.env_prefix()),
+            win_data_dir.to_string_lossy().into_owned(),
+        );
         let resolved_game = resolve_windows_game_exe(game_path);
         env.insert(format!("{}_GAME_EXE", build.env_prefix()), resolved_game);
+        if !game_path.trim().is_empty() {
+            let game_dir_key = format!("{}_GAME_DIR", build.env_prefix());
+            let has_game_dir = env
+                .get(&game_dir_key)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if !has_game_dir {
+                env.insert(
+                    game_dir_key,
+                    game_folder(game_path).to_string_lossy().into_owned(),
+                );
+            }
+        }
     } else {
         env.insert(format!("{}_LINUX_DATA", build.env_prefix()), saves_str);
         env.insert(
@@ -1060,7 +1138,12 @@ pub fn build_environment_for_os(
                 &["sl.interposer.dll"][..],
                 false,
             ),
-            ("XESS_PATH", "xess", &["libxess.dll"][..], false),
+            (
+                "XESS_PATH",
+                "xess",
+                &["libxess.dll", "libxess_fg.dll"][..],
+                false,
+            ),
             ("MFG_UNLOCKER", "mfg", &["MFGUnlocker.dll"][..], true),
         ] {
             let var = format!("{pfx}_{suffix}");
@@ -1120,8 +1203,131 @@ pub fn build_environment_for_os(
         }
     }
 
+    if on_windows && build.id == "larp-sandwich-native" {
+        let ls_settings = read_larp_sandwich_settings(&runtime_root);
+        let has_cache_dir = env
+            .get("LARP_CACHE_DIR")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if !has_cache_dir {
+            if let Some(cache_dir) = detect_larp_sandwich_cache_dir(&runtime_root) {
+                env.insert(
+                    "LARP_CACHE_DIR".to_string(),
+                    cache_dir.to_string_lossy().into_owned(),
+                );
+            }
+        }
+        if let Some(settings) = &ls_settings {
+            let has_console = env
+                .get("LARP_CONSOLE")
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if !has_console {
+                if let Some(console) = settings
+                    .get("Console")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| *s == "series-x" || *s == "series-s")
+                {
+                    env.insert("LARP_CONSOLE".to_string(), console.to_string());
+                }
+            }
+            let has_resolution = env
+                .get("LARP_RESOLUTION")
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if !has_resolution {
+                if let Some(resolution) = settings
+                    .get("Resolution")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    env.insert("LARP_RESOLUTION".to_string(), resolution.to_string());
+                }
+            }
+        }
+        let has_mods_dir = env
+            .get("LARP_MODS_DIR")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if !has_mods_dir {
+            let mods_dir = runtime_root.join("mods");
+            if mods_dir.is_dir() {
+                env.insert(
+                    "LARP_MODS_DIR".to_string(),
+                    mods_dir.to_string_lossy().into_owned(),
+                );
+            }
+        }
+    }
+
+    if on_windows && build.id == "darner" {
+        let has_cache_dir = env
+            .get("DARNER_CACHE_DIR")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if !has_cache_dir {
+            if let Some(cache_dir) = detect_darner_cache_dir(&runtime_root, &data_home()) {
+                env.insert(
+                    "DARNER_CACHE_DIR".to_string(),
+                    cache_dir.to_string_lossy().into_owned(),
+                );
+            }
+        }
+    }
+
     env.retain(|_, value| !value.is_empty());
     env
+}
+
+fn read_larp_sandwich_settings(build_root: &Path) -> Option<Value> {
+    if build_root.as_os_str().is_empty() {
+        return None;
+    }
+    let text = std::fs::read_to_string(build_root.join("launcher-settings.json")).ok()?;
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    serde_json::from_str::<Value>(trimmed).ok()
+}
+
+pub fn detect_larp_sandwich_cache_dir(build_root: &Path) -> Option<PathBuf> {
+    if build_root.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(parsed) = read_larp_sandwich_settings(build_root) {
+        if let Some(cache_dir) = parsed
+            .get("CacheDir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(expand(cache_dir));
+        }
+    }
+    Some(build_root.join("cache"))
+}
+
+pub fn detect_darner_cache_dir(build_root: &Path, local_data: &Path) -> Option<PathBuf> {
+    if !local_data.as_os_str().is_empty()
+        && (local_data.join("darner").join("folders.txt").is_file()
+            || local_data.join("darner").join("cache-next").is_dir())
+    {
+        return None;
+    }
+    if build_root.as_os_str().is_empty() {
+        return None;
+    }
+    for rel in ["cache-next", "cache"] {
+        let candidate = build_root.join(rel);
+        let non_empty = candidate.is_dir()
+            && std::fs::read_dir(&candidate)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+        if non_empty {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn detect_lmb_cache_dir(build_root: &Path, local_data: &Path) -> Option<PathBuf> {
@@ -1274,8 +1480,15 @@ pub fn build_command_for_os(
     on_windows: bool,
 ) -> Vec<String> {
     let native = build.is_native();
+    let direct_win_aot =
+        !native && on_windows && !dry && build_win_game_program(build, values).is_some();
     let mut cmd = if native {
         native_command(build, game_path, saves_dir, dry)
+    } else if direct_win_aot {
+        vec![build_win_game_program(build, values)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()]
     } else if on_windows {
         // Direct Windows CLI contract shared by larp.exe, vodka.exe and kovak.exe:
         // `<exe> run <game_exe> [--execute] [--console ...] [-- <title_args>]`
@@ -1355,6 +1568,7 @@ pub fn build_command_for_os(
     // Title arguments such as -skipToIIS belong after a second `--` so the
     // wrapper and the layer parse their own flags first. If extra_args already
     // carries that separator, append the flags to its title arguments instead.
+    // AOT-compiled Windows title binaries take title arguments directly.
     let mut title_args = Vec::new();
     for option in &build.options {
         if option.kind != "arg-flag" {
@@ -1365,7 +1579,7 @@ pub fn build_command_for_os(
         }
     }
     if !title_args.is_empty() {
-        if !cmd[after_base..].iter().any(|arg| arg == "--") {
+        if !direct_win_aot && !cmd[after_base..].iter().any(|arg| arg == "--") {
             cmd.push("--".to_string());
         }
         cmd.extend(title_args);

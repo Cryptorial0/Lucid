@@ -900,119 +900,126 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
 
     let current = core.settings.current_build.clone();
     let builds: Vec<Build> = core.builds.clone();
-    for build in &builds {
-        if !build.supported_on_current_os()
-            || core
-                .settings
-                .hide_legacy_builds
-                .iter()
-                .any(|id| id == &build.id)
-        {
-            continue;
-        }
-        ensure_custom_build_icon(ui.ctx(), state, build);
-        let selected = build.id == current && state.page == Page::Build;
-        let sel_t = animate_bool(
-            ui.ctx(),
-            egui::Id::new(("rail-sel", build.id.as_str())),
-            selected,
-            0.24,
-        );
-        let values = core.values(&build.id);
-        let version = model::build_version(build, &values);
-        let run_missing = model::build_missing(build, &values);
-        let downloading = state.downloading_build.as_deref() == Some(build.id.as_str());
-        let installing = state.installing_build.as_deref() == Some(build.id.as_str());
-        let updating = state.updating_build.as_deref() == Some(build.id.as_str());
-        let deleting = state.deleting_build.as_deref() == Some(build.id.as_str());
-        let busy = downloading || installing || updating || deleting;
-        let dot_color = if busy {
-            ACCENT
-        } else if run_missing {
-            AMBER
-        } else {
-            SUCCESS
-        };
+    let list_max_height = (ui.available_height() - 110.0).max(64.0);
+    egui::ScrollArea::vertical()
+        .id_salt("rail-builds-scroll")
+        .max_height(list_max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for build in &builds {
+                if !build.supported_on_current_os()
+                    || core
+                        .settings
+                        .hide_legacy_builds
+                        .iter()
+                        .any(|id| id == &build.id)
+                {
+                    continue;
+                }
+                ensure_custom_build_icon(ui.ctx(), state, build);
+                let selected = build.id == current && state.page == Page::Build;
+                let sel_t = animate_bool(
+                    ui.ctx(),
+                    egui::Id::new(("rail-sel", build.id.as_str())),
+                    selected,
+                    0.24,
+                );
+                let values = core.values(&build.id);
+                let version = model::build_version(build, &values);
+                let run_missing = model::build_missing(build, &values);
+                let downloading = state.downloading_build.as_deref() == Some(build.id.as_str());
+                let installing = state.installing_build.as_deref() == Some(build.id.as_str());
+                let updating = state.updating_build.as_deref() == Some(build.id.as_str());
+                let deleting = state.deleting_build.as_deref() == Some(build.id.as_str());
+                let busy = downloading || installing || updating || deleting;
+                let dot_color = if busy {
+                    ACCENT
+                } else if run_missing {
+                    AMBER
+                } else {
+                    SUCCESS
+                };
 
-        let frame = egui::Frame::new()
-            .fill(with_alpha(RAISED, sel_t))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(10, 8));
-        let inner = frame.show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let border = lerp_color(HAIRLINE, with_alpha(ACCENT, 0.55), sel_t);
-                draw_build_icon(ui, state, build, 30.0, sel_t, border);
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&build.name).size(13.5).color(TEXT));
-                    let sub = if downloading {
-                        "downloading...".to_string()
-                    } else if installing {
-                        "installing...".to_string()
-                    } else if updating {
-                        "updating...".to_string()
-                    } else if deleting {
-                        "deleting...".to_string()
-                    } else if run_missing {
-                        "not installed".to_string()
-                    } else if version.is_empty() {
-                        "installed".to_string()
-                    } else {
-                        version
-                    };
-                    ui.label(RichText::new(sub).size(11.0).color(if busy {
-                        ACCENT
-                    } else if run_missing {
-                        AMBER
-                    } else {
-                        MUTED
-                    }));
+                let frame = egui::Frame::new()
+                    .fill(with_alpha(RAISED, sel_t))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8));
+                let inner = frame.show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let border = lerp_color(HAIRLINE, with_alpha(ACCENT, 0.55), sel_t);
+                        draw_build_icon(ui, state, build, 30.0, sel_t, border);
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&build.name).size(13.5).color(TEXT));
+                            let sub = if downloading {
+                                "downloading...".to_string()
+                            } else if installing {
+                                "installing...".to_string()
+                            } else if updating {
+                                "updating...".to_string()
+                            } else if deleting {
+                                "deleting...".to_string()
+                            } else if run_missing {
+                                "not installed".to_string()
+                            } else if version.is_empty() {
+                                "installed".to_string()
+                            } else {
+                                version
+                            };
+                            ui.label(RichText::new(sub).size(11.0).color(if busy {
+                                ACCENT
+                            } else if run_missing {
+                                AMBER
+                            } else {
+                                MUTED
+                            }));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (dot, _) =
+                                ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                2.8,
+                                with_alpha(dot_color, if selected || busy { 1.0 } else { 0.72 }),
+                            );
+                        });
+                    });
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (dot, _) =
-                        ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                    ui.painter().circle_filled(
-                        dot.center(),
-                        2.8,
-                        with_alpha(dot_color, if selected || busy { 1.0 } else { 0.72 }),
+                let response = inner.response.interact(egui::Sense::click());
+                if sel_t > 0.01 {
+                    let r = response.rect;
+                    let height = (r.height() - 12.0) * sel_t;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_center_size(
+                            egui::pos2(r.left() - 10.0, r.center().y),
+                            egui::vec2(3.0, height),
+                        ),
+                        CornerRadius::same(2),
+                        with_alpha(ACCENT, sel_t),
                     );
-                });
-            });
+                }
+                let hover_t = animate_bool(
+                    ui.ctx(),
+                    egui::Id::new(("rail-hover", build.id.as_str())),
+                    response.hovered() && !selected,
+                    0.18,
+                );
+                if hover_t > 0.01 {
+                    ui.painter().rect_stroke(
+                        response.rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0_f32, with_alpha(HAIRLINE, hover_t)),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                if response.clicked() && !selected {
+                    state.page = Page::Build;
+                    state.actions.push(Action::SwitchBuild(build.id.clone()));
+                }
+                ui.add_space(2.0);
+            }
         });
-        let response = inner.response.interact(egui::Sense::click());
-        if sel_t > 0.01 {
-            let r = response.rect;
-            let height = (r.height() - 12.0) * sel_t;
-            ui.painter().rect_filled(
-                egui::Rect::from_center_size(
-                    egui::pos2(r.left() - 10.0, r.center().y),
-                    egui::vec2(3.0, height),
-                ),
-                CornerRadius::same(2),
-                with_alpha(ACCENT, sel_t),
-            );
-        }
-        let hover_t = animate_bool(
-            ui.ctx(),
-            egui::Id::new(("rail-hover", build.id.as_str())),
-            response.hovered() && !selected,
-            0.18,
-        );
-        if hover_t > 0.01 {
-            ui.painter().rect_stroke(
-                response.rect,
-                CornerRadius::same(8),
-                Stroke::new(1.0_f32, with_alpha(HAIRLINE, hover_t)),
-                egui::StrokeKind::Middle,
-            );
-        }
-        if response.clicked() && !selected {
-            state.page = Page::Build;
-            state.actions.push(Action::SwitchBuild(build.id.clone()));
-        }
-        ui.add_space(2.0);
-    }
 
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
         ui.add_space(4.0);

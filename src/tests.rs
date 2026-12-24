@@ -133,10 +133,12 @@ fn registry_merges_overlay_and_adds_builds() {
             "larp",
             "larp-amd",
             "larp-more-better",
+            "larp-sandwich-native",
             "vodka",
             "vodka-rdna",
             "extra",
             "kovak",
+            "darner",
             "pengvin"
         ]
     );
@@ -165,7 +167,7 @@ fn registry_merges_overlay_and_adds_builds() {
 fn default_registry_is_valid() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
-    assert_eq!(registry.builds.len(), 7);
+    assert_eq!(registry.builds.len(), 9);
     for build in &registry.builds {
         assert!(!build.path.is_empty());
         assert!(!build.linux_dir.is_empty());
@@ -866,6 +868,20 @@ fn default_registry_has_live_release_sources() {
     assert_eq!(lmp.portwatch, "larp-more-better");
     assert!(lmp.supported_on_os("windows"));
     assert!(!lmp.supported_on_os("linux"));
+    let lsn = find("larp-sandwich-native");
+    assert!(lsn.download_available());
+    assert_eq!(
+        lsn.download.repo,
+        "https://git.gtahub.st/MochaMishu/LarpSandwich_Native"
+    );
+    assert_eq!(lsn.download.asset_glob, "LarpSandwich-Native-*-win64.zip");
+    assert_eq!(lsn.update.repo, lsn.download.repo);
+    assert_eq!(lsn.exe_hint, "bin/hustler.exe");
+    assert_eq!(lsn.win_launcher_exe, "LarpSandwich.exe");
+    assert_eq!(lsn.win_game_exe, "bin/larp.exe");
+    assert_eq!(lsn.data_mode, "portable");
+    assert!(lsn.supported_on_os("windows"));
+    assert!(!lsn.supported_on_os("linux"));
     let vodka_rdna = find("vodka-rdna");
     assert!(vodka_rdna.download_available());
     assert_eq!(vodka_rdna.download.repo, "VGLALALA/vodka-rdna");
@@ -880,6 +896,17 @@ fn default_registry_has_live_release_sources() {
     assert_eq!(kovak.update.repo, "Diegodevcpp/Kovak");
     assert_eq!(kovak.update.asset_glob, "kovak-win64.zip");
     assert_eq!(kovak.version.file, "CHANGELOG.md");
+    let darner = find("darner");
+    assert!(darner.download_available());
+    assert_eq!(darner.download.repo, "https://git.gtahub.st/TrustNo1/Darner");
+    assert_eq!(darner.download.asset_glob, "darner.exe");
+    assert_eq!(darner.update.repo, darner.download.repo);
+    assert_eq!(darner.exe_hint, "darner.exe");
+    assert_eq!(darner.env_prefix(), "DARNER");
+    assert_eq!(darner.data_mode, "isolated");
+    assert_eq!(darner.portwatch, "darner");
+    assert!(darner.supported_on_os("windows"));
+    assert!(!darner.supported_on_os("linux"));
     let pengvin = find("pengvin");
     assert!(pengvin.update.repo.is_empty());
     assert!(!pengvin.update.command.is_empty());
@@ -932,9 +959,11 @@ fn platform_support_filters_linux_and_windows_builds() {
             "larp",
             "larp-amd",
             "larp-more-better",
+            "larp-sandwich-native",
             "vodka",
             "vodka-rdna",
-            "kovak"
+            "kovak",
+            "darner"
         ]
     );
 
@@ -1438,7 +1467,7 @@ fn core_loads_registry_and_shared_saves() {
         vec![legacy],
         false,
     );
-    assert_eq!(core.builds.len(), 7);
+    assert_eq!(core.builds.len(), 9);
     assert_eq!(core.settings.current_build, "larp");
     assert!(core
         .saves_dir()
@@ -1466,10 +1495,13 @@ fn core_builds_environment_for_each_build() {
         } else {
             format!("{prefix}_LINUX_DATA")
         };
-        assert_eq!(
-            env[&data_key],
-            temp.path.join("data").join("saves").to_string_lossy()
+        let expected_data = model::effective_build_data_dir(
+            build,
+            &core.values(&build.id),
+            &core.saves_dir(),
+            cfg!(windows),
         );
+        assert_eq!(env[&data_key], expected_data.to_string_lossy());
         if !cfg!(windows) {
             let expected_log = std::path::Path::new("logs")
                 .join(format!("{}.log", build.id))
@@ -2070,6 +2102,7 @@ fn gui_launcher_commands_and_default_skip_launcher() {
 
     for (id, expected_exe) in [
         ("larp-more-better", "larp-launcher.exe"),
+        ("larp-sandwich-native", "LarpSandwich.exe"),
         ("vodka", "vodka-launcher.exe"),
         ("vodka-rdna", "vodka-launcher.exe"),
         ("kovak", "kovak-launcher.exe"),
@@ -2087,7 +2120,7 @@ fn gui_launcher_commands_and_default_skip_launcher() {
         assert_eq!(build.gui_launcher_command_for_os(&default_vals, false), None);
     }
 
-    for id in ["larp", "larp-amd"] {
+    for id in ["larp", "larp-amd", "darner"] {
         let build = find(id);
         assert!(!build.has_gui_launcher_for_os(false));
         assert!(!build.has_gui_launcher_for_os(true));
@@ -2144,6 +2177,18 @@ fn suggest_launcher_issue_url_and_detect_template() {
     fs::write(lmb.join("bin/larp.exe"), b"MZ").unwrap();
     assert_eq!(crate::detect_template(&lmb), "larp-more-better");
 
+    let darner = temp.path.join("Darner");
+    fs::create_dir_all(&darner).unwrap();
+    fs::write(darner.join("darner.exe"), b"MZ").unwrap();
+    assert_eq!(crate::detect_template(&darner), "darner");
+
+    let lsn = temp.path.join("LarpSandwichNative");
+    fs::create_dir_all(lsn.join("bin")).unwrap();
+    fs::write(lsn.join("LarpSandwich.exe"), b"MZ").unwrap();
+    fs::write(lsn.join("bin/hustler.exe"), b"MZ").unwrap();
+    fs::write(lsn.join("bin/hustler_game.dll"), b"MZ").unwrap();
+    assert_eq!(crate::detect_template(&lsn), "larp-sandwich-native");
+
     let unknown = temp.path.join("RandomApp");
     fs::create_dir_all(&unknown).unwrap();
     fs::write(unknown.join("app.exe"), b"MZ").unwrap();
@@ -2175,4 +2220,678 @@ fn core_removes_custom_overlay_build() {
     assert!(core.remove_overlay_build("my-fork").unwrap());
     assert!(!core.builds.iter().any(|b| b.id == "my-fork"));
     assert!(!core.remove_overlay_build("my-fork").unwrap());
+}
+
+#[test]
+fn darner_settings_saves_and_shaders_contract() {
+    let temp = temp("darner-contract");
+    let build_dir = temp.path.join("Darner");
+    let game_dir = temp.path.join("GTAVI");
+    let data_root = temp.path.join("data");
+    let saves_dir = data_root.join("saves");
+    let log_path = data_root.join("logs").join("darner.log");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::write(build_dir.join("darner.exe"), b"MZ").unwrap();
+
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let mut darner = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "darner")
+        .unwrap()
+        .clone();
+    darner.path = build_dir.to_string_lossy().into_owned();
+
+    let vals = BuildValues::default();
+    let expected_exe = game_dir
+        .join("game_scarlett_master.exe")
+        .to_string_lossy()
+        .into_owned();
+    let expected_darner = build_dir.join("darner.exe").to_string_lossy().into_owned();
+
+    let play_cmd = model::build_command_for_os(
+        &darner,
+        &vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        false,
+        true,
+    );
+    assert_eq!(
+        play_cmd,
+        vec![
+            expected_darner.clone(),
+            "run".to_string(),
+            expected_exe.clone(),
+            "--execute".to_string(),
+            "--".to_string(),
+            "-skipToIIS".to_string(),
+        ]
+    );
+
+    let mut s_vals = BuildValues::default();
+    s_vals
+        .options
+        .insert("--console".to_string(), Value::String("series-s".into()));
+    s_vals
+        .options
+        .insert("DARNER_FRAME_RATE".to_string(), Value::String("120".into()));
+    s_vals.options.insert(
+        "DARNER_DISPLAY_MODE".to_string(),
+        Value::String("borderless".into()),
+    );
+    let series_s_cmd = model::build_command_for_os(
+        &darner,
+        &s_vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        false,
+        true,
+    );
+    assert_eq!(
+        series_s_cmd,
+        vec![
+            expected_darner.clone(),
+            "run".to_string(),
+            expected_exe.clone(),
+            "--execute".to_string(),
+            "--console".to_string(),
+            "series-s".to_string(),
+            "--".to_string(),
+            "-skipToIIS".to_string(),
+        ]
+    );
+
+    let dry_cmd = model::build_command_for_os(
+        &darner,
+        &vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        true,
+        true,
+    );
+    assert_eq!(
+        dry_cmd,
+        vec![
+            expected_darner,
+            "run".to_string(),
+            expected_exe.clone(),
+            "--".to_string(),
+            "-skipToIIS".to_string(),
+        ]
+    );
+
+    let default_env = model::build_environment_for_os(
+        &darner,
+        &vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        &saves_dir,
+        &log_path,
+        true,
+    );
+    assert_eq!(
+        default_env["DARNER_DATA_DIR"],
+        data_root
+            .join("build-data")
+            .join("darner")
+            .to_string_lossy()
+    );
+    assert_ne!(default_env["DARNER_DATA_DIR"], saves_dir.to_string_lossy());
+    assert_eq!(default_env["DARNER_GAME_EXE"], expected_exe);
+    assert_eq!(default_env["DARNER_GAME_DIR"], game_dir.to_string_lossy());
+    assert!(!default_env.contains_key("DARNER_FRAME_RATE"));
+    assert!(!default_env.contains_key("DARNER_DISPLAY_MODE"));
+
+    let override_env = model::build_environment_for_os(
+        &darner,
+        &s_vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        &saves_dir,
+        &log_path,
+        true,
+    );
+    assert_eq!(override_env["DARNER_FRAME_RATE"], "120");
+    assert_eq!(override_env["DARNER_DISPLAY_MODE"], "borderless");
+    assert!(darner.win_setup_command.contains("get-dlss"));
+    assert!(darner.win_setup_command.contains("get-fsr"));
+
+    let local_data = temp.path.join("LocalAppData");
+    let portable_cache = build_dir.join("cache-next");
+    fs::create_dir_all(&portable_cache).unwrap();
+    fs::write(portable_cache.join("pipeline.bin"), b"ok").unwrap();
+    assert_eq!(
+        model::detect_darner_cache_dir(&build_dir, &local_data),
+        Some(portable_cache)
+    );
+    fs::create_dir_all(local_data.join("darner").join("cache-next")).unwrap();
+    assert_eq!(model::detect_darner_cache_dir(&build_dir, &local_data), None);
+}
+
+#[test]
+fn larp_sandwich_native_settings_saves_and_shaders_contract() {
+    let temp = temp("lsn-contract");
+    let build_dir = temp.path.join("LarpSandwichNative");
+    let game_dir = temp.path.join("GTAVI");
+    let saves_dir = temp.path.join("data").join("saves");
+    let log_path = temp.path.join("data").join("logs").join("lsn.log");
+    fs::create_dir_all(build_dir.join("bin").join("dlss")).unwrap();
+    fs::create_dir_all(build_dir.join("bin").join("xess")).unwrap();
+    fs::create_dir_all(build_dir.join("mods")).unwrap();
+    fs::write(build_dir.join("LarpSandwich.exe"), b"MZ").unwrap();
+    fs::write(build_dir.join("bin").join("hustler.exe"), b"MZ").unwrap();
+    fs::write(build_dir.join("bin").join("larp.exe"), b"MZ").unwrap();
+    fs::write(build_dir.join("bin").join("dlss").join("nvngx_dlss.dll"), b"MZ").unwrap();
+    fs::write(build_dir.join("bin").join("xess").join("libxess_fg.dll"), b"MZ").unwrap();
+
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let mut lsn = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "larp-sandwich-native")
+        .unwrap()
+        .clone();
+    lsn.path = build_dir.to_string_lossy().into_owned();
+    let vals = BuildValues::default();
+
+    assert_eq!(
+        model::build_program_for_os(&lsn, &vals, true),
+        build_dir.join("bin").join("hustler.exe")
+    );
+    assert_eq!(
+        lsn.gui_launcher_command_for_os(&vals, true),
+        Some(vec![build_dir
+            .join("LarpSandwich.exe")
+            .to_string_lossy()
+            .into_owned()])
+    );
+
+    let play_cmd = model::build_command_for_os(
+        &lsn,
+        &vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        false,
+        true,
+    );
+    assert_eq!(
+        play_cmd,
+        vec![
+            build_dir
+                .join("bin")
+                .join("larp.exe")
+                .to_string_lossy()
+                .into_owned(),
+            "-skipToIIS".to_string(),
+        ]
+    );
+
+    let dry_cmd = model::build_command_for_os(
+        &lsn,
+        &vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        true,
+        true,
+    );
+    assert_eq!(
+        dry_cmd,
+        vec![
+            build_dir
+                .join("bin")
+                .join("hustler.exe")
+                .to_string_lossy()
+                .into_owned(),
+            "run".to_string(),
+            game_dir
+                .join("game_scarlett_master.exe")
+                .to_string_lossy()
+                .into_owned(),
+            "--".to_string(),
+            "-skipToIIS".to_string(),
+        ]
+    );
+
+    let default_env = model::build_environment_for_os(
+        &lsn,
+        &vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        &saves_dir,
+        &log_path,
+        true,
+    );
+    assert_eq!(default_env["LARP_DATA_DIR"], build_dir.join("data").to_string_lossy());
+    assert_eq!(default_env["LARP_GAME_DIR"], game_dir.to_string_lossy());
+    assert_eq!(
+        default_env["LARP_CACHE_DIR"],
+        build_dir.join("cache").to_string_lossy()
+    );
+    assert_eq!(
+        default_env["LARP_MODS_DIR"],
+        build_dir.join("mods").to_string_lossy()
+    );
+    assert_eq!(
+        default_env["LARP_DLSS_PATH"],
+        build_dir.join("bin").join("dlss").to_string_lossy()
+    );
+    assert_eq!(
+        default_env["LARP_XESS_PATH"],
+        build_dir.join("bin").join("xess").to_string_lossy()
+    );
+    assert!(!default_env.contains_key("LARP_DISPLAY_MODE"));
+    assert!(!default_env.contains_key("LARP_CONSOLE"));
+
+    let custom_cache = temp.path.join("fast-nvme-cache");
+    fs::write(
+        build_dir.join("launcher-settings.json"),
+        serde_json::to_string(&json!({
+            "CacheDir": custom_cache.to_string_lossy(),
+            "Console": "series-s",
+            "Resolution": "3440x1440"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let inherited_env = model::build_environment_for_os(
+        &lsn,
+        &vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        &saves_dir,
+        &log_path,
+        true,
+    );
+    assert_eq!(inherited_env["LARP_CACHE_DIR"], custom_cache.to_string_lossy());
+    assert_eq!(inherited_env["LARP_CONSOLE"], "series-s");
+    assert_eq!(inherited_env["LARP_RESOLUTION"], "3440x1440");
+
+    let mut override_vals = BuildValues::default();
+    override_vals
+        .options
+        .insert("LARP_CONSOLE".to_string(), Value::String("series-x".into()));
+    override_vals
+        .options
+        .insert("LARP_RESOLUTION".to_string(), Value::String("2560x1440".into()));
+    let override_env = model::build_environment_for_os(
+        &lsn,
+        &override_vals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        &saves_dir,
+        &log_path,
+        true,
+    );
+    assert_eq!(override_env["LARP_CONSOLE"], "series-x");
+    assert_eq!(override_env["LARP_RESOLUTION"], "2560x1440");
+}
+
+#[test]
+fn isolated_and_portable_data_dirs_share_saves_keep_settings_separate_and_survive_delete() {
+    let temp = temp("isolated-saves");
+    let home = temp.path.join("home");
+    let shared = temp.path.join("data").join("saves");
+    let darner_data = temp.path.join("data").join("build-data").join("darner");
+    let lsn_dir = temp.path.join("builds").join("LarpSandwichNative");
+    let darner_legacy = temp.path.join("LocalAppData").join("darner").join("data");
+
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(shared.join("7952987A").join("saves")).unwrap();
+    fs::write(shared.join("7952987A").join("saves").join("slot1.bin"), b"s1").unwrap();
+    fs::write(shared.join("7952987A").join("settings.ini"), b"foreign=1\n").unwrap();
+
+    fs::create_dir_all(lsn_dir.join("data").join("7952987A").join("saves")).unwrap();
+    fs::create_dir_all(lsn_dir.join("data").join("7952987A").join("storage")).unwrap();
+    fs::write(
+        lsn_dir.join("data").join("7952987A").join("saves").join("slot2.bin"),
+        b"s2",
+    )
+    .unwrap();
+    fs::write(
+        lsn_dir
+            .join("data")
+            .join("7952987A")
+            .join("storage")
+            .join("profile.dat"),
+        b"prof",
+    )
+    .unwrap();
+    fs::write(
+        lsn_dir.join("data").join("7952987A").join("settings.ini"),
+        b"lsn=1\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(darner_legacy.join("7952987A").join("saves")).unwrap();
+    fs::write(
+        darner_legacy.join("7952987A").join("saves").join("slot3.bin"),
+        b"s3",
+    )
+    .unwrap();
+    fs::write(
+        darner_legacy.join("7952987A").join("settings.ini"),
+        b"darner_f1=1\n",
+    )
+    .unwrap();
+    fs::write(
+        darner_legacy.join("7952987A").join("menu_style.ini"),
+        b"DARNER_MENU_LAYOUT=left\n",
+    )
+    .unwrap();
+
+    saves::prepare_isolated_data_dir(&lsn_dir.join("data"), &shared, None).unwrap();
+    saves::prepare_isolated_data_dir(&darner_data, &shared, Some(&darner_legacy)).unwrap();
+
+    for root in [&shared, &lsn_dir.join("data"), &darner_data] {
+        assert_eq!(
+            fs::read(root.join("7952987A").join("saves").join("slot1.bin")).unwrap(),
+            b"s1"
+        );
+        assert_eq!(
+            fs::read(root.join("7952987A").join("saves").join("slot2.bin")).unwrap(),
+            b"s2"
+        );
+        assert_eq!(
+            fs::read(root.join("7952987A").join("saves").join("slot3.bin")).unwrap(),
+            b"s3"
+        );
+        assert_eq!(
+            fs::read(root.join("7952987A").join("storage").join("profile.dat")).unwrap(),
+            b"prof"
+        );
+    }
+
+    fs::write(
+        lsn_dir.join("data").join("7952987A").join("saves").join("slot4.bin"),
+        b"s4",
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(darner_data.join("7952987A").join("saves").join("slot4.bin")).unwrap(),
+        b"s4"
+    );
+    assert_eq!(
+        fs::read(shared.join("7952987A").join("saves").join("slot4.bin")).unwrap(),
+        b"s4"
+    );
+
+    assert_eq!(
+        fs::read_to_string(lsn_dir.join("data").join("7952987A").join("settings.ini")).unwrap(),
+        "lsn=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(darner_data.join("7952987A").join("settings.ini")).unwrap(),
+        "darner_f1=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(darner_data.join("7952987A").join("menu_style.ini")).unwrap(),
+        "DARNER_MENU_LAYOUT=left\n"
+    );
+
+    model::delete_build_files(&lsn_dir, &home, &shared, "").unwrap();
+    assert!(!lsn_dir.exists());
+    for slot in ["slot1.bin", "slot2.bin", "slot3.bin", "slot4.bin"] {
+        assert!(shared.join("7952987A").join("saves").join(slot).is_file());
+    }
+}
+
+#[test]
+fn updater_apply_handles_bare_exe_zip_preserve_and_retired_shaders() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let temp = temp("updater-bare-exe-zip");
+
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("LarpSandwich.exe", opts).unwrap();
+        zip.write_all(b"MZ-new-launcher").unwrap();
+        zip.start_file("bin/hustler.exe", opts).unwrap();
+        zip.write_all(b"MZ-new-hustler").unwrap();
+        zip.start_file("presets/My Settings.ini", opts).unwrap();
+        zip.write_all(b"default=1\n").unwrap();
+        zip.start_file("bin/bindings.ini", opts).unwrap();
+        zip.write_all(b"default=1\n").unwrap();
+        zip.start_file("bin/tools/shader-replace/new.compute.dxil", opts)
+            .unwrap();
+        zip.write_all(b"DXIL").unwrap();
+        zip.finish().unwrap();
+    }
+    let zip_bytes = zip_buf.into_inner();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let body: Vec<u8> = match path {
+                "/bad/darner.exe" => b"not a pe file".to_vec(),
+                "/good/darner.exe" => b"MZ-new-darner-binary".to_vec(),
+                "/LarpSandwich-Native-v0.1.8-beta-win64.zip" => zip_bytes.clone(),
+                _ => b"missing".to_vec(),
+            };
+            let status = if path == "/bad/darner.exe"
+                || path == "/good/darner.exe"
+                || path == "/LarpSandwich-Native-v0.1.8-beta-win64.zip"
+            {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+
+    let darner_dir = temp.path.join("Darner");
+    fs::create_dir_all(&darner_dir).unwrap();
+    fs::write(darner_dir.join("darner.exe"), b"MZ-old-darner").unwrap();
+    fs::write(darner_dir.join("options.ini"), b"keep-opt=1\n").unwrap();
+    fs::write(darner_dir.join("controls.ini"), b"keep-ctl=1\n").unwrap();
+    let darner_preserve = vec!["options.ini".to_string(), "controls.ini".to_string()];
+
+    let bad_err = updater::apply(
+        &darner_dir,
+        &format!("http://{addr}/bad/darner.exe"),
+        &darner_preserve,
+        &[],
+    )
+    .unwrap_err();
+    assert!(bad_err.contains("not a valid Windows executable"), "{bad_err}");
+    assert_eq!(fs::read(darner_dir.join("darner.exe")).unwrap(), b"MZ-old-darner");
+
+    updater::apply(
+        &darner_dir,
+        &format!("http://{addr}/good/darner.exe"),
+        &darner_preserve,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(darner_dir.join("darner.exe")).unwrap(),
+        b"MZ-new-darner-binary"
+    );
+    assert_eq!(
+        fs::read_to_string(darner_dir.join("options.ini")).unwrap(),
+        "keep-opt=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(darner_dir.join("controls.ini")).unwrap(),
+        "keep-ctl=1\n"
+    );
+
+    let lsn_dir = temp.path.join("LarpSandwichNative");
+    fs::create_dir_all(lsn_dir.join("presets")).unwrap();
+    fs::create_dir_all(lsn_dir.join("bin").join("tools").join("shader-replace")).unwrap();
+    fs::create_dir_all(lsn_dir.join("cache")).unwrap();
+    fs::write(lsn_dir.join("LarpSandwich.exe"), b"MZ-old-launcher").unwrap();
+    fs::write(lsn_dir.join("bin").join("hustler.exe"), b"MZ-old-hustler").unwrap();
+    fs::write(lsn_dir.join("bin").join("larp.exe"), b"MZ-generated").unwrap();
+    fs::write(lsn_dir.join("bin").join("render.pack"), b"PACK").unwrap();
+    fs::write(lsn_dir.join("cache").join("pipelines.bin"), b"CACHE").unwrap();
+    fs::write(lsn_dir.join("presets").join("My Settings.ini"), b"custom=1\n").unwrap();
+    fs::write(lsn_dir.join("bin").join("bindings.ini"), b"custom-keys=1\n").unwrap();
+    fs::write(
+        lsn_dir
+            .join("bin")
+            .join("tools")
+            .join("shader-replace")
+            .join("retired.compute.dxil"),
+        b"OLD",
+    )
+    .unwrap();
+
+    updater::apply(
+        &lsn_dir,
+        &format!("http://{addr}/LarpSandwich-Native-v0.1.8-beta-win64.zip"),
+        &[
+            "presets/My Settings.ini".to_string(),
+            "bin/bindings.ini".to_string(),
+        ],
+        &[],
+    )
+    .unwrap();
+    server.join().unwrap();
+
+    assert_eq!(
+        fs::read(lsn_dir.join("LarpSandwich.exe")).unwrap(),
+        b"MZ-new-launcher"
+    );
+    assert_eq!(
+        fs::read(lsn_dir.join("bin").join("hustler.exe")).unwrap(),
+        b"MZ-new-hustler"
+    );
+    assert_eq!(
+        fs::read(lsn_dir.join("bin").join("larp.exe")).unwrap(),
+        b"MZ-generated"
+    );
+    assert_eq!(
+        fs::read(lsn_dir.join("bin").join("render.pack")).unwrap(),
+        b"PACK"
+    );
+    assert_eq!(
+        fs::read(lsn_dir.join("cache").join("pipelines.bin")).unwrap(),
+        b"CACHE"
+    );
+    assert_eq!(
+        fs::read_to_string(lsn_dir.join("presets").join("My Settings.ini")).unwrap(),
+        "custom=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(lsn_dir.join("bin").join("bindings.ini")).unwrap(),
+        "custom-keys=1\n"
+    );
+    assert!(!lsn_dir
+        .join("bin")
+        .join("tools")
+        .join("shader-replace")
+        .join("retired.compute.dxil")
+        .exists());
+    assert!(lsn_dir
+        .join("bin")
+        .join("tools")
+        .join("shader-replace")
+        .join("new.compute.dxil")
+        .is_file());
+}
+
+#[test]
+fn ui_rail_renders_compact_window_with_many_builds() {
+    let temp = temp("ui-compact-rail");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    let ctx = egui::Context::default();
+    let mut state = ui::UiState::new(&ctx);
+    state.log_open = true;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(780.0, 620.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+}
+
+#[test]
+#[ignore = "live download and extraction test for Darner and LarpSandwich Native on git.gtahub.st"]
+fn live_verify_darner_and_larp_sandwich_native() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let darner = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "darner")
+        .unwrap();
+    let lsn = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "larp-sandwich-native")
+        .unwrap();
+
+    let temp = temp("live-darner-lsn");
+    let darner_dest = temp.path.join("Darner");
+    let lsn_dest = temp.path.join("LarpSandwichNative");
+
+    let darner_tag = updater::download_build_spec_for_os(&darner.download, &darner_dest, true)
+        .expect("darner download_build_spec_for_os failed");
+    let darner_exe = darner_dest.join("darner.exe");
+    assert!(darner_exe.is_file(), "darner.exe missing");
+    let darner_size = fs::metadata(&darner_exe).unwrap().len();
+    assert!(
+        darner_size > 10 * 1024 * 1024,
+        "darner.exe unexpectedly small: {darner_size}"
+    );
+    updater::verify_pe_executable(&darner_exe, "darner.exe").unwrap();
+    assert_eq!(crate::detect_template(&darner_dest), "darner");
+    eprintln!("[darner] OK tag={darner_tag} size={darner_size} bytes");
+
+    let lsn_tag = updater::download_build_spec_for_os(&lsn.download, &lsn_dest, true)
+        .expect("larp-sandwich-native download_build_spec_for_os failed");
+    assert!(lsn_dest.join("LarpSandwich.exe").is_file());
+    assert!(lsn_dest.join("bin").join("hustler.exe").is_file());
+    assert!(lsn_dest.join("presets").join("My Settings.ini").is_file());
+    assert!(lsn_dest.join("bin").join("bindings.ini").is_file());
+    let has_dxil = fs::read_dir(lsn_dest.join("bin").join("tools").join("shader-replace"))
+        .expect("bin/tools/shader-replace missing")
+        .flatten()
+        .any(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("dxil"))
+                .unwrap_or(false)
+        });
+    assert!(has_dxil, "no .dxil files found in bin/tools/shader-replace");
+    assert_eq!(crate::detect_template(&lsn_dest), "larp-sandwich-native");
+    eprintln!("[larp-sandwich-native] OK tag={lsn_tag} dxil=true");
 }

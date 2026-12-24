@@ -270,7 +270,7 @@ fn fetch_releases(repo: &str) -> Result<Vec<Release>, String> {
     let temp = util::TempDir::new("api");
     let output = temp.path.join("releases.json");
     let result = curl_command()
-        .args(["-sS", "-L", "--max-time", "30", "-A", "lucid", "-o"])
+        .args(["-sS", "-L", "--max-time", "60", "-A", "lucid", "-o"])
         .arg(&output)
         .args(["-w", "%{http_code}"])
         .arg(&url)
@@ -353,9 +353,57 @@ pub fn check(repo: &str, asset_glob: &str) -> Result<Option<(String, Asset)>, St
     Ok(select_from_releases(&releases, asset_glob))
 }
 
-/// Find the folder inside an extracted archive that holds `linux/run.sh`.
-#[cfg(unix)]
-fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
+fn has_exe(dir: &Path) -> bool {
+    for candidate in [dir.to_path_buf(), dir.join("bin")] {
+        let found = fs::read_dir(&candidate)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let p = entry.path();
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("exe"))
+                        .unwrap_or(false)
+            });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find the folder inside an extracted archive that holds the OS entry point
+/// (`linux/run.sh` on Unix, or an `.exe` at root or under `bin/` on Windows).
+fn find_build_root_for_os(extract_dir: &Path, on_windows: bool) -> Result<PathBuf, String> {
+    if on_windows {
+        if has_exe(extract_dir) {
+            return Ok(extract_dir.to_path_buf());
+        }
+        let read_dir = fs::read_dir(extract_dir)
+            .map_err(|err| format!("read {}: {err}", extract_dir.display()))?;
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path
+                .file_name()
+                .map(|name| name == "__MACOSX")
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if has_exe(&path) {
+                return Ok(path);
+            }
+        }
+        return Err(format!(
+            "The archive has no .exe inside it (checked {}).",
+            extract_dir.display()
+        ));
+    }
     if extract_dir.join("linux").join("run.sh").is_file() {
         return Ok(extract_dir.to_path_buf());
     }
@@ -383,55 +431,47 @@ fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-#[cfg(windows)]
-fn has_exe(dir: &Path) -> bool {
-    for candidate in [dir.to_path_buf(), dir.join("bin")] {
-        let found = fs::read_dir(&candidate)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|entry| {
-                let p = entry.path();
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("exe"))
-                        .unwrap_or(false)
-            });
-        if found {
-            return true;
-        }
-    }
-    false
+pub fn is_bare_exe_asset(name_or_url: &str) -> bool {
+    let base = name_or_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    base.to_ascii_lowercase().ends_with(".exe")
 }
 
-#[cfg(windows)]
-fn find_build_root(extract_dir: &Path) -> Result<PathBuf, String> {
-    if has_exe(extract_dir) {
-        return Ok(extract_dir.to_path_buf());
+fn bare_exe_filename(name_or_url: &str) -> Result<String, String> {
+    let base = name_or_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let name = base.rsplit('/').next().unwrap_or(base).trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || !name.to_ascii_lowercase().ends_with(".exe")
+    {
+        return Err(format!("Invalid executable asset name: {name_or_url}"));
     }
-    let read_dir = fs::read_dir(extract_dir)
-        .map_err(|err| format!("read {}: {err}", extract_dir.display()))?;
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if path
-            .file_name()
-            .map(|name| name == "__MACOSX")
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        if has_exe(&path) {
-            return Ok(path);
-        }
+    Ok(name.to_string())
+}
+
+pub fn verify_pe_executable(path: &Path, label: &str) -> Result<(), String> {
+    let len = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if len < 2 {
+        return Err(format!("Downloaded {label} is not a valid Windows executable"));
     }
-    Err(format!(
-        "The archive has no .exe inside it (checked {}).",
-        extract_dir.display()
-    ))
+    let mut magic = [0u8; 2];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .map_err(|err| format!("read {}: {err}", path.display()))?;
+    if &magic != b"MZ" {
+        return Err(format!("Downloaded {label} is not a valid Windows executable"));
+    }
+    Ok(())
 }
 
 /// Make `linux/*.sh` executable after an extract, matching the updater.
@@ -585,18 +625,38 @@ pub fn apply(
     clear_cache: &[PathBuf],
 ) -> Result<(), String> {
     let temp = util::TempDir::new("update");
-    let archive = temp.path.join("download.zip");
-    download_file(asset_url, &archive, "update the build", "900")?;
-
     let extract_dir = temp.path.join("extracted");
     fs::create_dir_all(&extract_dir).map_err(|err| format!("{}: {err}", extract_dir.display()))?;
-    let file = File::open(&archive).map_err(|err| format!("{}: {err}", archive.display()))?;
-    let mut zip =
-        zip::ZipArchive::new(file).map_err(|err| format!("open {}: {err}", archive.display()))?;
-    zip.extract(&extract_dir)
-        .map_err(|err| format!("extract {}: {err}", archive.display()))?;
 
-    let root = archive_root(&extract_dir);
+    let root = if is_bare_exe_asset(asset_url) {
+        let exe_name = bare_exe_filename(asset_url)?;
+        let downloaded = temp.path.join(&exe_name);
+        download_file(asset_url, &downloaded, "update the build", "900")?;
+        verify_pe_executable(&downloaded, &exe_name)?;
+        let dest_exe = extract_dir.join(&exe_name);
+        fs::copy(&downloaded, &dest_exe).map_err(|err| format!("{}: {err}", dest_exe.display()))?;
+        extract_dir.clone()
+    } else {
+        let url_base = asset_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let candidate = url_base.rsplit('/').next().unwrap_or("");
+        let lower = candidate.to_ascii_lowercase();
+        let archive_name = if lower.ends_with(".zip")
+            || lower.ends_with(".tar.gz")
+            || lower.ends_with(".tgz")
+        {
+            candidate.to_string()
+        } else {
+            "download.zip".to_string()
+        };
+        let archive = temp.path.join(&archive_name);
+        download_file(asset_url, &archive, "update the build", "900")?;
+        extract_release_archive(&archive_name, &archive, &extract_dir)?;
+        archive_root(&extract_dir)
+    };
     if !root.is_dir() {
         return Err("The update archive did not contain a folder".to_string());
     }
@@ -609,6 +669,16 @@ pub fn apply(
             fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
         }
         fs::copy(path, &destination).map_err(|err| format!("{}: {err}", destination.display()))?;
+    }
+
+    for rel in [
+        "bin/tools/shader-replace",
+        "bin/shader-replace",
+        "shader-replace",
+    ] {
+        if root.join(rel).is_dir() {
+            clear_directory(&target.join(rel));
+        }
     }
 
     copy_tree_over(&root, target)?;
@@ -774,23 +844,31 @@ pub fn download_build_spec(
     spec: &crate::model::DownloadSpec,
     dest: &Path,
 ) -> Result<String, String> {
+    download_build_spec_for_os(spec, dest, cfg!(windows))
+}
+
+pub fn download_build_spec_for_os(
+    spec: &crate::model::DownloadSpec,
+    dest: &Path,
+    on_windows: bool,
+) -> Result<String, String> {
     let repo = spec.repo.trim();
-    let asset_glob = spec.effective_asset_glob();
-    download_build_with_base(
+    let asset_glob = spec.effective_asset_glob_for_os(on_windows);
+    download_build_with_base_for_os(
         repo,
         asset_glob,
         spec.base_repo.trim(),
         spec.base_asset_glob.trim(),
         spec.linux_wrapper_url.trim(),
         dest,
+        on_windows,
     )
 }
 
 /// Download and extract a fresh build from the newest matching release asset.
-/// Supports .zip and .tar.gz/.tgz archives that contain `linux/run.sh`, or fall
-/// back to `linux_wrapper_url` when the archive omits the Linux wrapper.
-/// Extraction happens beside the destination and is renamed into place only
-/// after it is complete; an existing non-empty folder is never overwritten.
+/// Supports .zip, .tar.gz/.tgz, and bare Windows .exe releases. Extraction
+/// happens beside the destination and is renamed into place only after it is
+/// complete; an existing non-empty folder is never overwritten.
 #[allow(dead_code)]
 pub fn download_build(
     repo: &str,
@@ -798,16 +876,25 @@ pub fn download_build(
     linux_wrapper_url: &str,
     dest: &Path,
 ) -> Result<String, String> {
-    download_build_with_base(repo, asset_glob, "", "", linux_wrapper_url, dest)
+    download_build_with_base_for_os(
+        repo,
+        asset_glob,
+        "",
+        "",
+        linux_wrapper_url,
+        dest,
+        cfg!(windows),
+    )
 }
 
-fn download_build_with_base(
+fn download_build_with_base_for_os(
     repo: &str,
     asset_glob: &str,
     base_repo: &str,
     base_asset_glob: &str,
     linux_wrapper_url: &str,
     dest: &Path,
+    on_windows: bool,
 ) -> Result<String, String> {
     if dest.exists() {
         let empty = fs::read_dir(dest)
@@ -855,26 +942,34 @@ fn download_build_with_base(
         "900",
     )?;
     let extract_dir = temp.path.join("extracted");
-    extract_release_archive(&asset.name, &archive, &extract_dir)?;
-
-    let wrapper_url = if cfg!(windows) {
-        ""
+    let (root, needs_wrapper) = if is_bare_exe_asset(&asset.name) {
+        verify_pe_executable(&archive, &asset.name)?;
+        fs::create_dir_all(&extract_dir)
+            .map_err(|err| format!("{}: {err}", extract_dir.display()))?;
+        let dest_exe = extract_dir.join(&asset.name);
+        fs::copy(&archive, &dest_exe).map_err(|err| format!("{}: {err}", dest_exe.display()))?;
+        (extract_dir, false)
     } else {
-        linux_wrapper_url.trim()
-    };
-    let base_has_linux_run = base_root
-        .as_ref()
-        .map(|r| r.join("linux").join("run.sh").is_file())
-        .unwrap_or(false);
-    let (root, needs_wrapper) = match find_build_root(&extract_dir) {
-        Ok(root) => (root, false),
-        Err(err) => {
-            if base_has_linux_run {
-                (find_content_root(&extract_dir)?, false)
-            } else if !wrapper_url.is_empty() {
-                (find_content_root(&extract_dir)?, true)
-            } else {
-                return Err(err);
+        extract_release_archive(&asset.name, &archive, &extract_dir)?;
+        let wrapper_url = if on_windows {
+            ""
+        } else {
+            linux_wrapper_url.trim()
+        };
+        let base_has_linux_run = base_root
+            .as_ref()
+            .map(|r| r.join("linux").join("run.sh").is_file())
+            .unwrap_or(false);
+        match find_build_root_for_os(&extract_dir, on_windows) {
+            Ok(root) => (root, false),
+            Err(err) => {
+                if base_has_linux_run {
+                    (find_content_root(&extract_dir)?, false)
+                } else if !wrapper_url.is_empty() {
+                    (find_content_root(&extract_dir)?, true)
+                } else {
+                    return Err(err);
+                }
             }
         }
     };
@@ -905,6 +1000,7 @@ fn download_build_with_base(
         return Err(err);
     }
     if needs_wrapper {
+        let wrapper_url = linux_wrapper_url.trim();
         if let Err(err) = fetch_linux_wrapper(wrapper_url, &staging.join("linux")) {
             let _ = fs::remove_dir_all(&staging);
             return Err(err);

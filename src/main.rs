@@ -116,6 +116,7 @@ impl Core {
         let legacy = vec![
             model::data_home().join("larp").join("data"),
             model::data_home().join("vodka").join("data"),
+            model::data_home().join("darner").join("data"),
         ];
         Self::open(config_dir, data_dir, legacy, true)
     }
@@ -240,6 +241,39 @@ impl Core {
 
     pub fn saves_dir(&self) -> PathBuf {
         model::expand(&self.settings.saves_dir)
+    }
+
+    pub fn prepare_build_saves(&self, build: &Build) -> Result<(), String> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
+        let mode = build.data_mode.trim();
+        if mode != "portable" && mode != "isolated" {
+            return Ok(());
+        }
+        let values = self.values(&build.id);
+        let shared = self.saves_dir();
+        let target = model::effective_build_data_dir(build, &values, &shared, true);
+        let legacy = if build.id == "darner" {
+            Some(model::data_home().join("darner").join("data"))
+        } else {
+            None
+        };
+        saves::prepare_isolated_data_dir(&target, &shared, legacy.as_deref())
+    }
+
+    pub fn sync_build_saves_after_run(&self, build: &Build) {
+        if !cfg!(windows) {
+            return;
+        }
+        let mode = build.data_mode.trim();
+        if mode != "portable" && mode != "isolated" {
+            return;
+        }
+        let values = self.values(&build.id);
+        let shared = self.saves_dir();
+        let target = model::effective_build_data_dir(build, &values, &shared, true);
+        saves::sync_fallback_data_dir(&target, &shared);
     }
 
     pub fn save_settings(&self) -> Result<(), String> {
@@ -727,6 +761,9 @@ impl App {
                         }
                     };
                     self.refresh_meta();
+                    if let Some(build) = self.core.active_build().cloned() {
+                        self.core.sync_build_saves_after_run(&build);
+                    }
                     self.ui.saves_info_pending = false;
                     self.request_saves_info();
                 }
@@ -763,6 +800,20 @@ impl App {
                                 .or_default()
                                 .installed_tag = tag.clone();
                             let _ = self.core.save_settings();
+                            if let Some(build) = self
+                                .core
+                                .builds
+                                .iter()
+                                .find(|build| build.id == build_id)
+                                .cloned()
+                            {
+                                let values = self.core.values(&build.id);
+                                if model::build_path(&build, &values).is_dir() {
+                                    if let Err(err) = self.core.prepare_build_saves(&build) {
+                                        self.ui.push_log(format!("[saves] {err}"));
+                                    }
+                                }
+                            }
                             self.refresh_meta();
                             self.ui.status = format!("Updated to {tag}");
                             self.ui
@@ -957,6 +1008,20 @@ impl App {
                                 .or_default()
                                 .installed_tag = tag.clone();
                             let _ = self.core.save_settings();
+                            if let Some(build) = self
+                                .core
+                                .builds
+                                .iter()
+                                .find(|build| build.id == build_id)
+                                .cloned()
+                            {
+                                let values = self.core.values(&build.id);
+                                if model::build_path(&build, &values).is_dir() {
+                                    if let Err(err) = self.core.prepare_build_saves(&build) {
+                                        self.ui.push_log(format!("[saves] {err}"));
+                                    }
+                                }
+                            }
                             self.refresh_meta();
                             let name = self
                                 .core
@@ -1247,7 +1312,18 @@ impl App {
             .map(|exe| Path::new(exe).is_file())
             .unwrap_or(false);
 
-        if !opening_gui_launcher {
+        if opening_gui_launcher {
+            if !self.core.settings.game_path.trim().is_empty()
+                && build.update.preserve.iter().any(|p| p == "game-dir.txt")
+            {
+                let build_dir = model::build_path(&build, &values);
+                let game_dir_txt = build_dir.join("game-dir.txt");
+                if build_dir.is_dir() && !game_dir_txt.exists() {
+                    let game_dir = model::game_folder(&self.core.settings.game_path);
+                    let _ = fs::write(&game_dir_txt, format!("{}\n", game_dir.display()));
+                }
+            }
+        } else {
             let game = self.core.settings.game_path.trim().to_string();
             if game.is_empty() {
                 self.show_alert(
@@ -1282,6 +1358,28 @@ impl App {
                 self.show_alert("Build not found", message);
                 return;
             }
+            if cfg!(windows) && !dry {
+                if let Some(win_game_prog) = model::build_win_game_program(&build, &values) {
+                    let build_dir = model::build_path(&build, &values);
+                    let pack_missing = build_dir
+                        .join("bin")
+                        .join("tools")
+                        .join("larp-pack.exe")
+                        .is_file()
+                        && !build_dir.join("bin").join("render.pack").is_file();
+                    if !win_game_prog.is_file() || pack_missing {
+                        self.show_alert(
+                            "First-time setup required",
+                            format!(
+                                "{} must generate {} and bin\\render.pack from your game files once before direct launch.\n\nUncheck \"Skip built-in launcher\" on Overview and click Play once to complete first-time setup.",
+                                build.name,
+                                build.win_game_exe.replace('/', "\\")
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
         }
         let _ = self.core.save_settings();
 
@@ -1300,6 +1398,9 @@ impl App {
             }
         }
 
+        if let Err(err) = self.core.prepare_build_saves(&build) {
+            self.ui.push_log(format!("[saves] {err}"));
+        }
         let env = self.core.environment(&build);
         let cmd = if opening_gui_launcher {
             gui_launcher_cmd.unwrap_or_default()
@@ -2163,6 +2264,9 @@ impl App {
                     .retain(|id| id != &template);
                 self.core.settings.current_build = template.clone();
                 let _ = self.core.save_settings();
+                if let Err(err) = self.core.prepare_build_saves(&existing) {
+                    self.ui.push_log(format!("[saves] {err}"));
+                }
                 self.refresh_meta();
                 self.ui.page = ui::Page::Build;
                 self.ui.status = format!("Linked {} at {}", existing.name, path.display());
@@ -2233,6 +2337,11 @@ impl App {
         }
         self.core.settings.current_build = build_id.clone();
         let _ = self.core.save_settings();
+        if let Some(added) = self.core.builds.iter().find(|b| b.id == build_id).cloned() {
+            if let Err(err) = self.core.prepare_build_saves(&added) {
+                self.ui.push_log(format!("[saves] {err}"));
+            }
+        }
         self.refresh_meta();
         self.ui.page = ui::Page::Build;
         self.ui.status = format!("Added build {build_id}");
@@ -2542,7 +2651,14 @@ fn slug(name: &str) -> String {
 }
 
 fn detect_exe_hint(path: &Path) -> Option<String> {
-    for preferred in ["bin/larp.exe", "larp.exe", "vodka.exe", "kovak.exe"] {
+    for preferred in [
+        "bin/hustler.exe",
+        "bin/larp.exe",
+        "larp.exe",
+        "vodka.exe",
+        "kovak.exe",
+        "darner.exe",
+    ] {
         if path.join(preferred).is_file() {
             return Some(preferred.to_string());
         }
@@ -2591,6 +2707,17 @@ fn detect_template(path: &Path) -> String {
         }
     }
     let path_lower = path.to_string_lossy().to_lowercase();
+    if names.iter().any(|name| name.contains("darner")) {
+        return "darner".to_string();
+    }
+    if names.iter().any(|name| name.contains("hustler"))
+        || (names.iter().any(|name| name.contains("larpsandwich"))
+            && (path.join("bin").join("hustler_game.dll").is_file()
+                || path.join("bin").join("tools").join("larp-pack.exe").is_file()
+                || path_lower.contains("native")))
+    {
+        return "larp-sandwich-native".to_string();
+    }
     if names.iter().any(|name| name.contains("kovak")) {
         return "kovak".to_string();
     }

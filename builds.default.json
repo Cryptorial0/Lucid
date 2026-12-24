@@ -117,6 +117,47 @@
       },
       "version": {"file": "bin/BUILD.txt|BUILD.txt", "regex": "version=(v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.]+)?)"}
     },
+    "larp-sandwich-native": {
+      "id": "larp-sandwich-native",
+      "name": "LarpSandwich Native",
+      "order": 28,
+      "path": "~/Downloads/Compressed/LarpSandwichNative",
+      "linux_dir": "linux",
+      "exe_hint": "bin/hustler.exe",
+      "win_launcher_exe": "LarpSandwich.exe",
+      "win_game_exe": "bin/larp.exe",
+      "data_mode": "portable",
+      "portwatch": "",
+      "platforms": ["windows"],
+      "prefix_default": "",
+      "env": {},
+      "options": [
+        {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},
+        {"key": "LARP_CONSOLE", "label": "Console", "type": "env-combo", "values": ["", "series-x", "series-s"], "default": ""},
+        {"key": "LARP_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["", "120", "60", "40", "30", "240", "0"], "default": ""},
+        {"key": "LARP_RESOLUTION", "label": "Resolution", "type": "env-combo", "values": ["", "5120x2160", "3840x2400", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2880x1800", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1680x1050", "1664x936", "1440x900", "1280x800", "1280x720"], "default": ""},
+        {"key": "LARP_DISPLAY_MODE", "label": "Display mode", "type": "env-combo", "values": ["", "borderless", "windowed"], "default": ""},
+        {"key": "LARP_VSYNC", "label": "VSync", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "LARP_NO_TEARING", "label": "Disable tearing", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "LARP_DLSS_PRESET", "label": "DLSS preset", "type": "env-combo", "values": ["", "M", "L", "K", "J", "E", "D", "C"], "default": ""},
+        {"key": "LARP_DLSS_RR_PRESET", "label": "Ray Reconstruction preset", "type": "env-combo", "values": ["", "D", "E", "K", "M"], "default": ""},
+        {"key": "LARP_ANISO", "label": "Anisotropic filtering", "type": "env-combo", "values": ["", "0", "4", "8", "16"], "value_labels": {"0": "default", "4": "4x", "8": "8x", "16": "16x"}, "default": ""},
+        {"key": "LARP_PERF_OVERLAY", "label": "Performance overlay", "type": "env-combo", "values": ["", "simple", "full"], "default": ""},
+        {"key": "LARP_WEATHER_FIX", "label": "Weather and rain fix", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "LARP_CACHE_DIR", "label": "Shader cache folder", "type": "env-dir", "default": ""}
+      ],
+      "download": {
+        "repo": "https://git.gtahub.st/MochaMishu/LarpSandwich_Native",
+        "asset_glob": "LarpSandwich-Native-*-win64.zip"
+      },
+      "update": {
+        "repo": "https://git.gtahub.st/MochaMishu/LarpSandwich_Native",
+        "asset_glob": "LarpSandwich-Native-*-win64.zip",
+        "preserve": ["presets/My Settings.ini", "bin/bindings.ini", "launcher-settings.json", "game-dir.txt"],
+        "clear_cache": []
+      },
+      "version": {"file": "BUILD.txt|bin/BUILD.txt", "regex": "(v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.]+)?)"}
+    },
     "vodka": {
       "id": "vodka",
       "name": "VODKA",
@@ -249,6 +290,51 @@
         "clear_cache": []
       },
       "version": {"file": "CHANGELOG.md", "regex": "\\d+\\.\\d+\\.\\d+"}
+    },
+    "darner": {
+      "id": "darner",
+      "name": "Darner",
+      "order": 45,
+      "path": "~/Downloads/Compressed/Darner",
+      "linux_dir": "linux",
+      "exe_hint": "darner.exe",
+      "data_mode": "isolated",
+      "portwatch": "darner",
+      "platforms": ["windows"],
+      "env_prefix": "DARNER",
+      "prefix_default": "",
+      "win_setup_command": "& '{build_dir}\\darner.exe' get-dlss; & '{build_dir}\\darner.exe' get-fsr",
+      "env": {},
+      "options": [
+        {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["", "series-x", "series-s"], "value_labels": {"": "auto"}, "default": ""},
+        {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},
+        {"key": "DARNER_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["", "60", "40", "30", "120", "144", "240", "unlimited"], "default": ""},
+        {"key": "DARNER_RESOLUTION", "label": "Resolution", "type": "env-combo", "values": ["", "3840x2160", "5120x1440", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"], "default": ""},
+        {"key": "DARNER_DISPLAY_MODE", "label": "Display mode", "type": "env-combo", "values": ["", "borderless", "windowed"], "default": ""},
+        {"key": "DARNER_UPSCALER", "label": "Upscaler", "type": "env-combo", "values": ["", "off", "dlss", "fsr", "dittosr"], "default": ""},
+        {"key": "DARNER_UPSCALER_SCALE", "label": "Upscaler mode", "type": "env-combo", "values": ["", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance"], "default": ""},
+        {"key": "DARNER_RR", "label": "DLSS Ray Reconstruction", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "DARNER_SHARPENING", "label": "Upscaler sharpening", "type": "env-combo", "values": ["", "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"], "default": ""},
+        {"key": "DARNER_FRAME_GENERATION", "label": "Frame generation", "type": "env-combo", "values": ["", "off", "2x", "3x", "4x"], "default": ""},
+        {"key": "DARNER_FRAME_GENERATOR", "label": "Frame generator", "type": "env-combo", "values": ["", "dlss", "fsr", "mvfg", "ditto"], "default": ""},
+        {"key": "DARNER_MENU_RT", "label": "Ray tracing", "type": "env-combo", "values": ["", "hardware", "off"], "default": ""},
+        {"key": "DARNER_HDR", "label": "HDR10", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "DARNER_CONTROLS", "label": "Input mode", "type": "env-combo", "values": ["", "auto", "mnk", "pad", "dualsense"], "default": ""},
+        {"key": "DARNER_FIRST_PERSON", "label": "First-person camera", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "DARNER_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""},
+        {"key": "DARNER_CACHE_DIR", "label": "Shader cache folder", "type": "env-dir", "default": ""}
+      ],
+      "download": {
+        "repo": "https://git.gtahub.st/TrustNo1/Darner",
+        "asset_glob": "darner.exe"
+      },
+      "update": {
+        "repo": "https://git.gtahub.st/TrustNo1/Darner",
+        "asset_glob": "darner.exe",
+        "preserve": ["options.ini", "controls.ini", "settings.ini", "menu_style.ini", "bindings.ini"],
+        "clear_cache": []
+      },
+      "version": {"file": "BUILD.txt", "regex": "(v?\\d{4}\\.\\d{2}\\.\\d{2}\\.\\d{2}|v?\\d+\\.\\d+\\.\\d+)"}
     },
     "pengvin": {
       "id": "pengvin",

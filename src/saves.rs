@@ -5,9 +5,13 @@ use crate::util;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+pub const DEFAULT_TITLE_ID: &str = "7952987A";
+pub const SHARED_TITLE_SUBDIRS: &[&str] = &["saves", "storage", "profiles"];
 
 #[derive(Clone, Debug)]
 pub struct BackupEntry {
@@ -187,12 +191,31 @@ pub fn restore(
     Ok(safety)
 }
 
+fn is_port_private_entry(name: &str) -> bool {
+    name.eq_ignore_ascii_case("settings.ini")
+        || name.eq_ignore_ascii_case("menu_style.ini")
+        || name.eq_ignore_ascii_case("controls.ini")
+        || name.eq_ignore_ascii_case("bindings.ini")
+        || name.eq_ignore_ascii_case("temp")
+}
+
 fn copy_dir(source: &Path, destination: &Path) -> Result<(), String> {
     fs::create_dir_all(destination).map_err(|err| format!("{}: {err}", destination.display()))?;
     let read_dir = fs::read_dir(source).map_err(|err| format!("{}: {err}", source.display()))?;
     for entry in read_dir.flatten() {
         let path = entry.path();
-        let target = destination.join(entry.file_name());
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_port_private_entry(&name_str) {
+            continue;
+        }
+        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        if path.is_file()
+            && (extension.eq_ignore_ascii_case("log") || extension.eq_ignore_ascii_case("tmp"))
+        {
+            continue;
+        }
+        let target = destination.join(name);
         let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
         if is_dir {
             copy_dir(&path, &target)?;
@@ -201,6 +224,258 @@ fn copy_dir(source: &Path, destination: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub fn is_link_or_junction(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return meta.file_type().is_symlink() || (meta.file_attributes() & 0x400) != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+pub fn remove_link_or_junction(path: &Path) -> std::io::Result<()> {
+    if !is_link_or_junction(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a link or junction",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
+}
+
+pub fn unlink_junctions_under(root: &Path) {
+    if is_link_or_junction(root) {
+        let _ = remove_link_or_junction(root);
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if is_link_or_junction(&path) {
+            let _ = remove_link_or_junction(&path);
+        } else if fs::symlink_metadata(&path)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
+            unlink_junctions_under(&path);
+        }
+    }
+}
+
+fn create_dir_link(target: &Path, link: &Path) -> Result<(), String> {
+    let resolved = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let text = resolved.to_string_lossy().into_owned();
+        let clean_target = if text.starts_with(r"\\?\UNC\") {
+            text
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            text
+        };
+        let output = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(&clean_target)
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|err| format!("mklink /J failed to run: {err}"))?;
+        if !output.status.success() || !is_link_or_junction(link) {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("mklink /J failed: {stderr}"));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&resolved, link)
+            .map_err(|err| format!("symlink {}: {err}", link.display()))
+    }
+}
+
+fn merge_newer_files(src: &Path, dst: &Path) {
+    if !src.is_dir() || same_path(src, dst) {
+        return;
+    }
+    if fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if is_link_or_junction(&path) {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        let is_dir = fs::symlink_metadata(&path)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false);
+        if is_dir {
+            merge_newer_files(&path, &target);
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("tmp") {
+            continue;
+        }
+        let copy_it = if !target.exists() {
+            true
+        } else {
+            let src_m = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let dst_m = fs::metadata(&target).and_then(|m| m.modified()).ok();
+            match (src_m, dst_m) {
+                (Some(s), Some(d)) => s > d,
+                _ => false,
+            }
+        };
+        if copy_it {
+            let _ = fs::copy(&path, &target);
+        }
+    }
+}
+
+fn collect_title_ids(dir: &Path, out: &mut BTreeSet<String>) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if path.join("saves").exists() || path.join("storage").exists() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+}
+
+/// Prepare a build-specific data folder where ONLY `saves`, `storage`, and
+/// `profiles` under each title id are linked to Lucid's shared saves directory,
+/// keeping port-private files like `settings.ini`, `menu_style.ini`,
+/// `controls.ini`, and `temp/` isolated per build.
+pub fn prepare_isolated_data_dir(
+    build_data_dir: &Path,
+    shared_saves_dir: &Path,
+    legacy_source: Option<&Path>,
+) -> Result<(), String> {
+    if same_path(build_data_dir, shared_saves_dir) {
+        return Ok(());
+    }
+    fs::create_dir_all(build_data_dir)
+        .map_err(|err| format!("{}: {err}", build_data_dir.display()))?;
+    fs::create_dir_all(shared_saves_dir)
+        .map_err(|err| format!("{}: {err}", shared_saves_dir.display()))?;
+
+    if let Some(legacy) = legacy_source {
+        let marker = build_data_dir.join(".lucid-legacy-imported");
+        if !marker.exists() && legacy.is_dir() && !same_path(legacy, build_data_dir) {
+            for sub in SHARED_TITLE_SUBDIRS {
+                let legacy_sub = legacy.join(DEFAULT_TITLE_ID).join(sub);
+                if legacy_sub.is_dir() {
+                    merge_newer_files(&legacy_sub, &shared_saves_dir.join(DEFAULT_TITLE_ID).join(sub));
+                }
+            }
+            for ini in ["settings.ini", "menu_style.ini", "controls.ini", "bindings.ini"] {
+                let src_ini = legacy.join(DEFAULT_TITLE_ID).join(ini);
+                let dst_ini = build_data_dir.join(DEFAULT_TITLE_ID).join(ini);
+                if src_ini.is_file() && !dst_ini.exists() {
+                    if let Some(parent) = dst_ini.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::copy(&src_ini, &dst_ini);
+                }
+            }
+            let _ = fs::write(&marker, b"1\n");
+        }
+    }
+
+    let mut title_ids = BTreeSet::new();
+    title_ids.insert(DEFAULT_TITLE_ID.to_string());
+    collect_title_ids(shared_saves_dir, &mut title_ids);
+    collect_title_ids(build_data_dir, &mut title_ids);
+
+    for title_id in title_ids {
+        fs::create_dir_all(build_data_dir.join(&title_id))
+            .map_err(|err| format!("{}: {err}", build_data_dir.join(&title_id).display()))?;
+        fs::create_dir_all(shared_saves_dir.join(&title_id))
+            .map_err(|err| format!("{}: {err}", shared_saves_dir.join(&title_id).display()))?;
+        for sub in SHARED_TITLE_SUBDIRS {
+            let shared_sub = shared_saves_dir.join(&title_id).join(sub);
+            let build_sub = build_data_dir.join(&title_id).join(sub);
+            if *sub == "profiles"
+                && !shared_sub.exists()
+                && !is_link_or_junction(&build_sub)
+                && !build_sub.exists()
+            {
+                continue;
+            }
+            fs::create_dir_all(&shared_sub)
+                .map_err(|err| format!("{}: {err}", shared_sub.display()))?;
+            if is_link_or_junction(&build_sub) {
+                if same_path(&build_sub, &shared_sub) {
+                    continue;
+                }
+                let _ = remove_link_or_junction(&build_sub);
+            } else if build_sub.is_dir() {
+                merge_newer_files(&build_sub, &shared_sub);
+                let _ = fs::remove_dir_all(&build_sub);
+            }
+            if create_dir_link(&shared_sub, &build_sub).is_err() {
+                let _ = fs::create_dir_all(&build_sub);
+                merge_newer_files(&shared_sub, &build_sub);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// When directory links/junctions could not be created (for example on exFAT),
+/// merge newer save files back into the shared saves folder after a run exits.
+pub fn sync_fallback_data_dir(build_data_dir: &Path, shared_saves_dir: &Path) {
+    if !build_data_dir.is_dir() || same_path(build_data_dir, shared_saves_dir) {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(build_data_dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let title_dir = entry.path();
+        if !title_dir.is_dir() || is_link_or_junction(&title_dir) {
+            continue;
+        }
+        let Some(title_id) = title_dir.file_name() else {
+            continue;
+        };
+        for sub in SHARED_TITLE_SUBDIRS {
+            let build_sub = title_dir.join(sub);
+            if build_sub.is_dir() && !is_link_or_junction(&build_sub) {
+                merge_newer_files(&build_sub, &shared_saves_dir.join(title_id).join(sub));
+            }
+        }
+    }
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -227,11 +502,17 @@ pub fn migrate(saves_dir: &Path, legacy_dirs: &[PathBuf]) -> Vec<String> {
         };
         for entry in read_dir.flatten() {
             let path = entry.path();
-            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-            if path.is_file() && (extension == "log" || extension == "tmp") {
+            let name = entry.file_name();
+            if is_port_private_entry(&name.to_string_lossy()) {
                 continue;
             }
-            let destination = saves_dir.join(entry.file_name());
+            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+            if path.is_file()
+                && (extension.eq_ignore_ascii_case("log") || extension.eq_ignore_ascii_case("tmp"))
+            {
+                continue;
+            }
+            let destination = saves_dir.join(name);
             if destination.exists() {
                 continue;
             }
