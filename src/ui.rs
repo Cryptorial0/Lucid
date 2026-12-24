@@ -1757,28 +1757,27 @@ fn draw_overall_progress(
                         milestone_badge(ui, &reached);
                     });
                 });
-                ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for (label, value) in [
-                        ("Builds ranked", ranked_count.to_string()),
-                        ("Testers", total_testers.to_string()),
-                        ("Milestone", reached.clone()),
-                    ] {
-                        egui::Frame::new()
-                            .fill(RAISED)
-                            .stroke(Stroke::new(1.0_f32, HAIRLINE))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                    ui.set_min_width(88.0);
-                                    ui.label(RichText::new(value).size(15.0).color(TEXT));
-                                    ui.label(RichText::new(label).size(10.5).color(MUTED));
-                                });
+                let stats_w = 114.0 * 3.0 + 16.0;
+                let spare = (ui.available_width() - stats_w).max(12.0);
+                ui.add_space(spare);
+                for (label, value) in [
+                    ("Milestone", reached.clone()),
+                    ("Testers", total_testers.to_string()),
+                    ("Builds ranked", ranked_count.to_string()),
+                ] {
+                    egui::Frame::new()
+                        .fill(RAISED)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(88.0);
+                                ui.label(RichText::new(value).size(15.0).color(TEXT));
+                                ui.label(RichText::new(label).size(10.5).color(MUTED));
                             });
-                        ui.add_space(6.0);
-                    }
-                });
+                        });
+                }
             });
             ui.add_space(12.0);
             progress_bar_full(ui, (score / 100.0) as f32, 14.0, ACCENT);
