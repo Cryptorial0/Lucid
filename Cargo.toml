@@ -1,6 +1,6 @@
 [package]
 name = "lucid"
-version = "1.1.5"
+version = "1.1.6"
 edition = "2021"
 description = "Lucid - one launcher for LARP, LARP-AMD, LarpMoreBetter, VODKA, VODKA-RDNA, Kovak, PengVIn and future builds"
 
@@ -25,6 +25,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 2
