@@ -904,9 +904,10 @@ fn default_registry_has_live_release_sources() {
     assert_eq!(darner.exe_hint, "darner.exe");
     assert_eq!(darner.env_prefix(), "DARNER");
     assert_eq!(darner.data_mode, "isolated");
+    assert!(darner.linux_proton);
     assert_eq!(darner.portwatch, "darner");
     assert!(darner.supported_on_os("windows"));
-    assert!(!darner.supported_on_os("linux"));
+    assert!(darner.supported_on_os("linux"));
     let pengvin = find("pengvin");
     assert!(pengvin.update.repo.is_empty());
     assert!(!pengvin.update.command.is_empty());
@@ -944,6 +945,7 @@ fn platform_support_filters_linux_and_windows_builds() {
             "vodka",
             "vodka-rdna",
             "kovak",
+            "darner",
             "pengvin"
         ]
     );
@@ -1490,7 +1492,8 @@ fn core_builds_environment_for_each_build() {
     for build in &core.builds {
         let env = core.environment(build);
         let prefix = build.env_prefix();
-        let data_key = if cfg!(windows) {
+        let direct_proton = build.uses_direct_proton(cfg!(windows));
+        let data_key = if cfg!(windows) || direct_proton {
             format!("{prefix}_DATA_DIR")
         } else {
             format!("{prefix}_LINUX_DATA")
@@ -1501,8 +1504,13 @@ fn core_builds_environment_for_each_build() {
             &core.saves_dir(),
             cfg!(windows),
         );
-        assert_eq!(env[&data_key], expected_data.to_string_lossy());
-        if !cfg!(windows) {
+        let expected_data_str = if direct_proton {
+            model::to_wine_path(&expected_data)
+        } else {
+            expected_data.to_string_lossy().into_owned()
+        };
+        assert_eq!(env[&data_key], expected_data_str);
+        if !cfg!(windows) && !direct_proton {
             let expected_log = std::path::Path::new("logs")
                 .join(format!("{}.log", build.id))
                 .to_string_lossy()
@@ -1816,6 +1824,7 @@ fn ui_alerts_render() {
     state.alert = Some(ui::Alert {
         title: "Test".to_string(),
         text: "Something happened".to_string(),
+        action: None,
     });
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -2894,4 +2903,183 @@ fn live_verify_darner_and_larp_sandwich_native() {
     assert!(has_dxil, "no .dxil files found in bin/tools/shader-replace");
     assert_eq!(crate::detect_template(&lsn_dest), "larp-sandwich-native");
     eprintln!("[larp-sandwich-native] OK tag={lsn_tag} dxil=true");
+}
+
+#[test]
+fn darner_linux_proton_command_env_and_isolated_saves() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let darner = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "darner")
+        .unwrap();
+    assert!(darner.uses_direct_proton(false));
+    assert!(!darner.uses_direct_proton(true));
+
+    assert_eq!(
+        model::preferred_proton(&[
+            "/steam/Proton 11.0".to_string(),
+            "/steam/GE-Proton11-17-x86_64".to_string(),
+            "/steam/Proton - Experimental".to_string(),
+        ]),
+        Some("/steam/Proton - Experimental".to_string())
+    );
+    assert_eq!(
+        model::preferred_proton(&[
+            "/steam/Proton 11.0".to_string(),
+            "/steam/GE-Proton11-17-x86_64".to_string(),
+        ]),
+        Some("/steam/GE-Proton11-17-x86_64".to_string())
+    );
+
+    assert_eq!(
+        model::to_wine_path(Path::new("/mnt/KingstonSSD/Games/GTAVI")),
+        "Z:\\mnt\\KingstonSSD\\Games\\GTAVI"
+    );
+    assert_eq!(
+        model::to_wine_path(Path::new("C:\\Games\\GTAVI")),
+        "C:\\Games\\GTAVI"
+    );
+
+    let temp = temp("darner-linux-proton");
+    let build_dir = temp.path.join("Darner");
+    let fsr_dir = build_dir.join("fsr");
+    let cache_dir = build_dir.join("cache-next");
+    fs::create_dir_all(&fsr_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(build_dir.join("darner.exe"), b"MZ").unwrap();
+    fs::write(fsr_dir.join("amd_fidelityfx_loader_dx12.dll"), b"dll").unwrap();
+    fs::write(cache_dir.join("entry.bin"), b"cache").unwrap();
+
+    let mut values = model::BuildValues::default();
+    values.path = build_dir.to_string_lossy().into_owned();
+    values.prefix = temp.path.join("pfx").to_string_lossy().into_owned();
+    values.proton = temp.path.join("Proton - Experimental").to_string_lossy().into_owned();
+    let shared_saves = temp.path.join("data").join("saves");
+    let game_dir = temp.path.join("GTAVI");
+    let log_path = temp.path.join("logs").join("darner.log");
+
+    assert_eq!(
+        model::build_program_for_os(darner, &values, false),
+        build_dir.join("darner.exe")
+    );
+
+    let env = model::build_environment_for_os(
+        darner,
+        &values,
+        &game_dir.to_string_lossy(),
+        &values.prefix,
+        &values.proton,
+        &shared_saves,
+        &log_path,
+        false,
+    );
+    let expected_data = temp.path.join("data").join("build-data").join("darner");
+    assert_eq!(
+        env.get("DARNER_DATA_DIR").map(String::as_str),
+        Some(model::to_wine_path(&expected_data).as_str())
+    );
+    assert_eq!(
+        env.get("DARNER_GAME_DIR").map(String::as_str),
+        Some(model::to_wine_path(&game_dir).as_str())
+    );
+    assert_eq!(
+        env.get("DARNER_FSR_PATH").map(String::as_str),
+        Some(model::to_wine_path(&fsr_dir).as_str())
+    );
+    assert_eq!(
+        env.get("DARNER_CACHE_DIR").map(String::as_str),
+        Some(model::to_wine_path(&cache_dir).as_str())
+    );
+    assert_eq!(
+        env.get("__GL_SHADER_DISK_CACHE_SIZE").map(String::as_str),
+        Some("4294967295")
+    );
+    assert_eq!(
+        env.get("WINEPREFIX").map(String::as_str),
+        Some(values.prefix.as_str())
+    );
+    assert_eq!(
+        env.get("STEAM_COMPAT_DATA_PATH").map(String::as_str),
+        Some(values.prefix.as_str())
+    );
+    assert_eq!(
+        env.get("PROTONPATH").map(String::as_str),
+        Some(values.proton.as_str())
+    );
+
+    let cmd = model::build_command_for_os(
+        darner,
+        &values,
+        &game_dir.to_string_lossy(),
+        "",
+        &shared_saves.to_string_lossy(),
+        false,
+        false,
+    );
+    assert!(cmd.iter().any(|arg| arg == &build_dir.join("darner.exe").to_string_lossy().into_owned()));
+    assert!(cmd.iter().any(|arg| arg == "run"));
+    assert!(cmd.iter().any(|arg| arg == "--execute"));
+    assert!(cmd.iter().any(|arg| arg == "--"));
+    assert!(cmd.iter().any(|arg| arg == "-skipToIIS"));
+
+    let dry_cmd = model::build_command_for_os(
+        darner,
+        &values,
+        &game_dir.to_string_lossy(),
+        "",
+        &shared_saves.to_string_lossy(),
+        true,
+        false,
+    );
+    assert!(!dry_cmd.iter().any(|arg| arg == "--execute"));
+
+    #[cfg(unix)]
+    {
+        let core = crate::Core::open(
+            temp.path.join("config"),
+            temp.path.join("data"),
+            Vec::new(),
+            false,
+        );
+        let shared_title = core.saves_dir().join("7952987A");
+        fs::create_dir_all(shared_title.join("saves")).unwrap();
+        fs::write(shared_title.join("saves").join("slot0.sav"), b"save").unwrap();
+        fs::write(shared_title.join("settings.ini"), b"other-port=1\n").unwrap();
+        core.prepare_build_saves(darner).unwrap();
+        let darner_title = expected_data.join("7952987A");
+        assert!(darner_title.join("saves").join("slot0.sav").is_file());
+        assert!(!darner_title.join("settings.ini").exists());
+    }
+}
+
+#[test]
+fn ui_self_update_shows_restart_now_button() {
+    let temp = temp("ui-self-update-restart");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    let ctx = egui::Context::default();
+    let mut state = ui::UiState::new(&ctx);
+    state.page = ui::Page::Settings;
+    state.self_update_installed = Some("v1.1.4".to_string());
+    state.self_update_target = Some(temp.path.join("lucid"));
+    state.alert = Some(ui::Alert {
+        title: "Lucid updated".to_string(),
+        text: "Lucid v1.1.4 was installed atomically.".to_string(),
+        action: Some(("Restart now".to_string(), ui::Action::RestartSelf)),
+    });
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(940.0, 860.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+    assert_eq!(state.self_update_installed.as_deref(), Some("v1.1.4"));
+    assert!(state.alert.is_some());
 }

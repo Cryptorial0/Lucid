@@ -244,7 +244,7 @@ impl Core {
     }
 
     pub fn prepare_build_saves(&self, build: &Build) -> Result<(), String> {
-        if !cfg!(windows) {
+        if !cfg!(windows) && !build.linux_proton {
             return Ok(());
         }
         let mode = build.data_mode.trim();
@@ -253,8 +253,8 @@ impl Core {
         }
         let values = self.values(&build.id);
         let shared = self.saves_dir();
-        let target = model::effective_build_data_dir(build, &values, &shared, true);
-        let legacy = if build.id == "darner" {
+        let target = model::effective_build_data_dir(build, &values, &shared, cfg!(windows));
+        let legacy = if cfg!(windows) && build.id == "darner" {
             Some(model::data_home().join("darner").join("data"))
         } else {
             None
@@ -263,7 +263,7 @@ impl Core {
     }
 
     pub fn sync_build_saves_after_run(&self, build: &Build) {
-        if !cfg!(windows) {
+        if !cfg!(windows) && !build.linux_proton {
             return;
         }
         let mode = build.data_mode.trim();
@@ -272,7 +272,7 @@ impl Core {
         }
         let values = self.values(&build.id);
         let shared = self.saves_dir();
-        let target = model::effective_build_data_dir(build, &values, &shared, true);
+        let target = model::effective_build_data_dir(build, &values, &shared, cfg!(windows));
         saves::sync_fallback_data_dir(&target, &shared);
     }
 
@@ -470,7 +470,8 @@ struct App {
     tx: Sender<Event>,
     rx: Receiver<Event>,
     ctx: egui::Context,
-    _lock: File,
+    lock: Option<File>,
+    lock_path: PathBuf,
     portwatch_last_attempt: Option<Instant>,
 }
 
@@ -479,6 +480,7 @@ impl App {
         core: Core,
         creation: &eframe::CreationContext<'_>,
         lock: File,
+        lock_path: PathBuf,
         auto_launch: bool,
     ) -> Self {
         let ctx = creation.egui_ctx.clone();
@@ -495,7 +497,8 @@ impl App {
             tx,
             rx,
             ctx,
-            _lock: lock,
+            lock: Some(lock),
+            lock_path,
             portwatch_last_attempt: None,
         };
         app.ui.installed = portwatch::read_installed(&portwatch::installed_path(&portwatch_dir));
@@ -696,6 +699,7 @@ impl App {
         self.ui.alert = Some(Alert {
             title: title.to_string(),
             text: text.into(),
+            action: None,
         });
     }
 
@@ -977,17 +981,21 @@ impl App {
                     self.ui.self_updating = false;
                     match result {
                         Ok(path) => {
+                            self.ui.self_update_installed = Some(tag.clone());
+                            self.ui.self_update_target = Some(path.clone());
                             self.ui.status = format!("Lucid {tag} installed; restart to apply");
                             self.ui.push_log(format!(
                                 "[updater] Installed Lucid {tag} at {}",
                                 path.display()
                             ));
-                            self.show_alert(
-                                "Lucid updated",
-                                format!(
-                                    "Lucid {tag} was installed atomically. Restart Lucid to use the new version."
+                            self.ui.log_open = true;
+                            self.ui.alert = Some(Alert {
+                                title: "Lucid updated".to_string(),
+                                text: format!(
+                                    "Lucid {tag} was installed atomically. Restart now to use the new version."
                                 ),
-                            );
+                                action: Some(("Restart now".to_string(), Action::RestartSelf)),
+                            });
                         }
                         Err(err) => {
                             self.ui.status = "Lucid update failed".to_string();
@@ -1204,6 +1212,7 @@ impl App {
             Action::ApplyUpdate(info) => self.apply_update(info),
             Action::CheckSelfUpdate => self.check_lucid_update(true),
             Action::ApplySelfUpdate(info) => self.apply_lucid_update(info),
+            Action::RestartSelf => self.restart_self(),
             Action::DownloadBuild { build_id } => self.download_build_by_id(&build_id),
             Action::InstallBuild { build_id } => self.install_build_by_id(&build_id),
             Action::DeleteBuild {
@@ -1410,8 +1419,32 @@ impl App {
             self.core.command(&build)
         };
         let is_game = !dry && !opening_gui_launcher;
+        let direct_proton = build.uses_direct_proton(cfg!(windows));
+        if direct_proton {
+            if let Some(prefix) = env.get("WINEPREFIX") {
+                if let Err(err) = fs::create_dir_all(prefix) {
+                    self.show_alert(
+                        "Prefix error",
+                        format!("Could not create Proton prefix {prefix}: {err}"),
+                    );
+                    return;
+                }
+            }
+            let has_runner = model::which_program("umu-run").is_some()
+                || env
+                    .get("PROTONPATH")
+                    .map(|p| Path::new(p).join("proton").is_file())
+                    .unwrap_or(false);
+            if !has_runner {
+                self.show_alert(
+                    "Proton not found",
+                    "Install umu-launcher or select a Steam Proton build under Runtime.",
+                );
+                return;
+            }
+        }
         let build_dir = model::build_path(&build, &values);
-        let run_cwd = if cfg!(windows) && !build.is_native() && build_dir.is_dir() {
+        let run_cwd = if (cfg!(windows) || direct_proton) && !build.is_native() && build_dir.is_dir() {
             Some(build_dir)
         } else {
             None
@@ -1478,6 +1511,47 @@ impl App {
         };
         let values = self.core.values(&build.id);
         let build_dir = model::build_path(&build, &values);
+        if build.uses_direct_proton(cfg!(windows)) {
+            let exe = model::build_program(&build, &values);
+            if !exe.is_file() {
+                self.show_alert(
+                    "Build not found",
+                    format!("{} does not exist.", exe.display()),
+                );
+                return;
+            }
+            let env = self.core.environment(&build);
+            if let Some(prefix) = env.get("WINEPREFIX") {
+                let _ = fs::create_dir_all(prefix);
+            }
+            let runner = model::direct_proton_runner_argv(&values);
+            let runner_cmd = util::shell_join(&runner);
+            let exe_q = util::shell_quote(&exe.to_string_lossy());
+            let setup_cmd = format!("{runner_cmd} {exe_q} get-dlss && {runner_cmd} {exe_q} get-fsr");
+            self.ui.push_log(format!("$ {setup_cmd}"));
+            self.ui.status = format!("Setting up {}...", build.name);
+            self.ui.running = true;
+            let argv = vec!["sh".to_string(), "-c".to_string(), setup_cmd];
+            let cwd = if build_dir.is_dir() {
+                build_dir
+            } else {
+                model::home_dir()
+            };
+            if let Err(err) = spawn_process(
+                argv,
+                env,
+                Some(cwd),
+                false,
+                self.tx.clone(),
+                self.ctx.clone(),
+                self.ui.pid.clone(),
+                Event::RunFinished,
+            ) {
+                self.ui.running = false;
+                self.show_alert("Setup failed", err);
+            }
+            return;
+        }
         if build.is_native() || cfg!(windows) {
             let raw_cmd = build.effective_setup_command();
             if raw_cmd.is_empty() {
@@ -1996,6 +2070,53 @@ impl App {
             let _ = tx.send(Event::SelfUpdateApplied { tag, result });
             ctx.request_repaint();
         });
+    }
+
+    fn restart_self(&mut self) {
+        let _ = self.core.save_settings();
+        self.stop_drpc();
+        let target = self
+            .ui
+            .self_update_target
+            .clone()
+            .or_else(|| std::env::current_exe().ok());
+        let Some(exe) = target else {
+            self.show_alert(
+                "Restart failed",
+                "Could not determine the path to the updated Lucid executable.",
+            );
+            return;
+        };
+        if !exe.is_file() {
+            self.show_alert(
+                "Restart failed",
+                format!("{} does not exist.", exe.display()),
+            );
+            return;
+        }
+        // Release the single-instance lock before spawning so the new instance
+        // does not fail with "Lucid is already running."
+        self.lock.take();
+        let mut command = Command::new(&exe);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        command.process_group(0);
+        match command.spawn() {
+            Ok(_) => {
+                self.ui.status = "Restarting Lucid...".to_string();
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(err) => {
+                self.lock = acquire_lock(&self.lock_path);
+                self.show_alert(
+                    "Restart failed",
+                    format!("Could not start {}: {err}", exe.display()),
+                );
+            }
+        }
     }
 
     fn check_updates(&mut self) {
@@ -2892,7 +3013,8 @@ fn main() {
         util::notify_error(APP_NAME, &format!("{}: {err}", config_dir.display()));
         return;
     }
-    let Some(lock) = acquire_lock(&config_dir.join("launcher.lock")) else {
+    let lock_path = config_dir.join("launcher.lock");
+    let Some(lock) = acquire_lock(&lock_path) else {
         util::notify_error(APP_NAME, &format!("{APP_NAME} is already running."));
         return;
     };
@@ -2913,7 +3035,15 @@ fn main() {
     let result = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |creation| Ok(Box::new(App::new(core, creation, lock, auto_launch)))),
+        Box::new(move |creation| {
+            Ok(Box::new(App::new(
+                core,
+                creation,
+                lock,
+                lock_path,
+                auto_launch,
+            )))
+        }),
     );
     if let Err(err) = result {
         eprintln!("lucid: {err}");

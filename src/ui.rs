@@ -109,6 +109,7 @@ pub struct BuildMeta {
 pub struct Alert {
     pub title: String,
     pub text: String,
+    pub action: Option<(String, Action)>,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +144,7 @@ pub enum Action {
     ApplyUpdate(UpdateInfo),
     CheckSelfUpdate,
     ApplySelfUpdate(SelfUpdateInfo),
+    RestartSelf,
     DownloadBuild {
         build_id: String,
     },
@@ -211,6 +213,8 @@ pub struct UiState {
     pub pending_update: Option<UpdateInfo>,
     pub pending_self_update: Option<SelfUpdateInfo>,
     pub self_updating: bool,
+    pub self_update_installed: Option<String>,
+    pub self_update_target: Option<PathBuf>,
     pub download_prompt: Option<String>,
     pub downloading_build: Option<String>,
     pub install_prompt: Option<String>,
@@ -258,7 +262,7 @@ impl UiState {
             splash_tex: load_texture(ctx, "splash", SPLASH_BYTES),
             app_icon: load_texture(ctx, "app-icon", APP_ICON_BYTES),
             build_icons: load_default_build_icons(ctx),
-            protons: detect_protons(),
+            protons: model::detect_protons(),
             actions: Vec::new(),
             alert: None,
             restore_open: false,
@@ -267,6 +271,8 @@ impl UiState {
             pending_update: None,
             pending_self_update: None,
             self_updating: false,
+            self_update_installed: None,
+            self_update_target: None,
             download_prompt: None,
             downloading_build: None,
             install_prompt: None,
@@ -553,67 +559,6 @@ fn ranked_builds(snapshot: &portwatch::Snapshot) -> Vec<(&String, &portwatch::Bu
             .then_with(|| a.1.name.cmp(&b.1.name))
     });
     ranked
-}
-
-fn detect_protons() -> Vec<String> {
-    #[cfg(windows)]
-    {
-        return Vec::new();
-    }
-    #[cfg(not(windows))]
-    {
-        let home = model::home_dir();
-        let roots = [
-            home.join(".local/share/Steam/compatibilitytools.d"),
-            home.join(".steam/root/compatibilitytools.d"),
-            home.join(".local/share/Steam/steamapps/common"),
-            home.join(".steam/root/steamapps/common"),
-            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"),
-            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common"),
-            PathBuf::from("/usr/share/steam/compatibilitytools.d"),
-        ];
-        let mut found: Vec<String> = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for root in roots {
-            let Ok(read_dir) = std::fs::read_dir(&root) else {
-                continue;
-            };
-            let mut entries: Vec<_> = read_dir.flatten().map(|entry| entry.path()).collect();
-            entries.sort();
-            entries.reverse();
-            for path in entries {
-                if !path.is_dir() {
-                    continue;
-                }
-                let proton = path.join("proton");
-                let executable = std::fs::metadata(&proton)
-                    .map(|metadata| {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            metadata.permissions().mode() & 0o111 != 0
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            metadata.is_file()
-                        }
-                    })
-                    .unwrap_or(false);
-                if !executable {
-                    continue;
-                }
-                let resolved = path
-                    .canonicalize()
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .into_owned();
-                if seen.insert(resolved.clone()) {
-                    found.push(resolved);
-                }
-            }
-        }
-        found
-    }
 }
 
 pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
@@ -2491,6 +2436,15 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
                         state.actions.push(Action::BrowseProton);
                     }
                 });
+                if build.linux_proton {
+                    ui.label(
+                        RichText::new(
+                            "Direct Proton launch (no run.sh). Proton Experimental is recommended on NVIDIA.",
+                        )
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Prefix").size(12.0).color(MUTED));
@@ -2530,7 +2484,9 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
             group_title(ui, "Maintenance");
             ui.horizontal(|ui| {
                 let native = build.is_native();
+                let direct_proton = build.uses_direct_proton(cfg!(windows));
                 if !native
+                    && !direct_proton
                     && !cfg!(windows)
                     && ui
                         .add_enabled(!any_busy, egui::Button::new("Check setup"))
@@ -2538,7 +2494,7 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
                 {
                     state.actions.push(Action::CheckSetup);
                 }
-                if (native || cfg!(windows))
+                if (native || direct_proton || cfg!(windows))
                     && !build.effective_setup_command().is_empty()
                     && ui
                         .add_enabled(
@@ -2551,6 +2507,7 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
                 }
                 let supports_install = meta.as_ref().map(|m| m.supports_install).unwrap_or(false);
                 if !native
+                    && !direct_proton
                     && !cfg!(windows)
                     && supports_install
                     && ui
@@ -2920,7 +2877,29 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         {
             state.actions.push(Action::CheckSelfUpdate);
         }
+        if state.self_update_installed.is_some()
+            && ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Restart now")
+                            .color(Color32::from_rgb(24, 16, 14))
+                            .strong(),
+                    )
+                    .fill(ACCENT)
+                    .stroke(Stroke::NONE),
+                )
+                .clicked()
+        {
+            state.actions.push(Action::RestartSelf);
+        }
     });
+    if let Some(tag) = state.self_update_installed.as_deref() {
+        ui.label(
+            RichText::new(format!("Lucid {tag} is installed. Restart to apply."))
+                .size(11.5)
+                .color(SUCCESS),
+        );
+    }
     ui.label(
         RichText::new(
             "Lucid checks Cryptorial0/Lucid for a newer release on startup and asks before replacing itself.",
@@ -3195,9 +3174,30 @@ fn draw_alert(ctx: &egui::Context, state: &mut UiState) {
         .show(ctx, |ui| {
             ui.label(alert.text);
             ui.add_space(6.0);
-            if ui.button("OK").clicked() {
-                state.alert = None;
-            }
+            ui.horizontal(|ui| {
+                if let Some((label, action)) = alert.action {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(&label)
+                                    .color(Color32::from_rgb(24, 16, 14))
+                                    .strong(),
+                            )
+                            .fill(ACCENT)
+                            .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        state.alert = None;
+                        state.actions.push(action);
+                    }
+                    if ui.button("Later").clicked() {
+                        state.alert = None;
+                    }
+                } else if ui.button("OK").clicked() {
+                    state.alert = None;
+                }
+            });
         });
 }
 

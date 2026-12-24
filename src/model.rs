@@ -178,13 +178,16 @@ pub struct Build {
     /// `LarpSandwich.exe`), invoked directly without `run <game_exe> --execute`
     /// when `Skip built-in launcher` is enabled.
     pub win_game_exe: String,
-    /// Save-data layout on Windows:
+    /// Save-data layout for Windows builds (and direct-Proton Linux builds):
     /// `""` passes Lucid's shared `saves_dir` directly, `"portable"` uses
     /// `<build_dir>/data`, and `"isolated"` uses `<saves_parent>/build-data/<id>`.
     /// For `"portable"` and `"isolated"`, only `<title_id>/{saves,storage,profiles}`
     /// are linked to Lucid's shared saves directory so per-build `settings.ini`
     /// stays isolated.
     pub data_mode: String,
+    /// When true on Linux, launch `exe_hint` directly through `umu-run` or a
+    /// local Steam Proton installation instead of `<linux_dir>/run.sh`.
+    pub linux_proton: bool,
     pub env_prefix: String,
     pub prefix_default: String,
     /// Build id in the PortWatch VI community data, for mods and Lab stats.
@@ -232,6 +235,7 @@ impl Default for Build {
             win_launcher_exe: String::new(),
             win_game_exe: String::new(),
             data_mode: String::new(),
+            linux_proton: false,
             env_prefix: "LARP".to_string(),
             prefix_default: String::new(),
             portwatch: String::new(),
@@ -268,6 +272,11 @@ impl Build {
     /// Native builds carry their own command template instead of `run.sh`.
     pub fn is_native(&self) -> bool {
         !self.command.trim().is_empty()
+    }
+
+    /// True when the build runs its Windows executable directly under Proton on Linux.
+    pub fn uses_direct_proton(&self, on_windows: bool) -> bool {
+        !on_windows && !self.is_native() && self.linux_proton
     }
 
     /// True when the build supports the named OS (`"linux"`, `"windows"`).
@@ -698,7 +707,7 @@ pub fn effective_build_data_dir(
     saves_dir: &Path,
     on_windows: bool,
 ) -> PathBuf {
-    if on_windows {
+    if on_windows || build.linux_proton {
         match build.data_mode.trim() {
             "portable" => {
                 let root = build_path(build, values);
@@ -725,7 +734,7 @@ pub fn build_program_for_os(build: &Build, values: &BuildValues, on_windows: boo
             return expand(first);
         }
     }
-    if on_windows {
+    if on_windows || build.linux_proton {
         let exe = if build.exe_hint.trim().is_empty() {
             "larp.exe"
         } else {
@@ -1053,6 +1062,7 @@ pub fn build_environment_for_os(
     }
 
     let saves_str = saves_dir.to_string_lossy().into_owned();
+    let direct_proton = build.uses_direct_proton(on_windows);
     if on_windows {
         let win_data_dir = effective_build_data_dir(build, values, saves_dir, true);
         env.insert(
@@ -1074,6 +1084,73 @@ pub fn build_environment_for_os(
                 );
             }
         }
+    } else if direct_proton {
+        let data_dir = effective_build_data_dir(build, values, saves_dir, false);
+        env.insert(
+            format!("{}_DATA_DIR", build.env_prefix()),
+            to_wine_path(&data_dir),
+        );
+        let resolved_game = resolve_windows_game_exe(game_path);
+        if !resolved_game.is_empty() {
+            env.insert(
+                format!("{}_GAME_EXE", build.env_prefix()),
+                to_wine_path(Path::new(&resolved_game)),
+            );
+        }
+        if !game_path.trim().is_empty() {
+            let game_dir_key = format!("{}_GAME_DIR", build.env_prefix());
+            let has_game_dir = env
+                .get(&game_dir_key)
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if !has_game_dir {
+                env.insert(game_dir_key, to_wine_path(&game_folder(game_path)));
+            }
+        }
+        let expanded_prefix = if !prefix.trim().is_empty() {
+            Some(expand(prefix))
+        } else {
+            None
+        };
+        if let Some(ref pfx_path) = expanded_prefix {
+            let pfx_str = pfx_path.to_string_lossy().into_owned();
+            env.insert("WINEPREFIX".to_string(), pfx_str.clone());
+            env.insert("STEAM_COMPAT_DATA_PATH".to_string(), pfx_str);
+        }
+        let chosen_proton = if !proton.trim().is_empty() {
+            Some(expand(proton).to_string_lossy().into_owned())
+        } else {
+            preferred_proton(&detect_protons())
+        };
+        if let Some(proton_path) = chosen_proton {
+            env.insert("PROTONPATH".to_string(), proton_path);
+        }
+        if !env.contains_key("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
+            for candidate in [
+                home_dir().join(".local/share/Steam"),
+                home_dir().join(".steam/root"),
+            ] {
+                if candidate.is_dir() {
+                    env.insert(
+                        "STEAM_COMPAT_CLIENT_INSTALL_PATH".to_string(),
+                        candidate.to_string_lossy().into_owned(),
+                    );
+                    break;
+                }
+            }
+        }
+        let runtime_dir = build_path(build, values);
+        if !runtime_dir.as_os_str().is_empty() {
+            env.insert(
+                "STEAM_COMPAT_INSTALL_PATH".to_string(),
+                runtime_dir.to_string_lossy().into_owned(),
+            );
+        }
+        env.entry("GAMEID".to_string())
+            .or_insert_with(|| "umu-default".to_string());
+        // Darner's driver shader cache is ~1.7 GB; NVIDIA drops caches over 1 GB unless raised.
+        env.entry("__GL_SHADER_DISK_CACHE_SIZE".to_string())
+            .or_insert_with(|| "4294967295".to_string());
     } else {
         env.insert(format!("{}_LINUX_DATA", build.env_prefix()), saves_str);
         env.insert(
@@ -1262,17 +1339,42 @@ pub fn build_environment_for_os(
         }
     }
 
-    if on_windows && build.id == "darner" {
+    if (on_windows || direct_proton) && build.id == "darner" {
         let has_cache_dir = env
             .get("DARNER_CACHE_DIR")
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false);
         if !has_cache_dir {
-            if let Some(cache_dir) = detect_darner_cache_dir(&runtime_root, &data_home()) {
+            let local_data = if direct_proton && !prefix.trim().is_empty() {
+                expand(prefix).join("drive_c/users/steamuser/AppData/Local")
+            } else {
+                data_home()
+            };
+            if let Some(cache_dir) = detect_darner_cache_dir(&runtime_root, &local_data) {
                 env.insert(
                     "DARNER_CACHE_DIR".to_string(),
                     cache_dir.to_string_lossy().into_owned(),
                 );
+            }
+        }
+    }
+
+    if direct_proton {
+        let pfx = build.env_prefix();
+        for suffix in [
+            "FSR_PATH",
+            "DLSS_PATH",
+            "STREAMLINE_DIR",
+            "XESS_PATH",
+            "MFG_UNLOCKER",
+            "SHADER_REPLACE",
+            "CACHE_DIR",
+        ] {
+            let key = format!("{pfx}_{suffix}");
+            if let Some(val) = env.get_mut(&key) {
+                if val.starts_with('/') {
+                    *val = to_wine_path(Path::new(val.as_str()));
+                }
             }
         }
     }
@@ -1428,6 +1530,153 @@ fn native_command(build: &Build, game_path: &str, saves_dir: &str, dry: bool) ->
     cmd
 }
 
+/// Convert a Linux absolute path to a Wine/Proton `Z:\...` path.
+/// Leaves existing Windows drive paths (for example `C:\...`) untouched.
+pub fn to_wine_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return raw.replace('/', "\\");
+    }
+    if raw.starts_with('/') {
+        let converted = raw
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .replace('/', "\\");
+        return format!("Z:\\{converted}");
+    }
+    raw.into_owned()
+}
+
+pub fn which_program(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        let executable = std::fs::metadata(&candidate)
+            .map(|metadata| {
+                if !metadata.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if executable {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn detect_protons() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        return Vec::new();
+    }
+    #[cfg(not(windows))]
+    {
+        let home = home_dir();
+        let roots = [
+            home.join(".local/share/Steam/compatibilitytools.d"),
+            home.join(".steam/root/compatibilitytools.d"),
+            home.join(".local/share/Steam/steamapps/common"),
+            home.join(".steam/root/steamapps/common"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common"),
+            PathBuf::from("/usr/share/steam/compatibilitytools.d"),
+        ];
+        let mut found: Vec<String> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for root in roots {
+            let Ok(read_dir) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            let mut entries: Vec<_> = read_dir.flatten().map(|entry| entry.path()).collect();
+            entries.sort();
+            entries.reverse();
+            for path in entries {
+                if !path.is_dir() {
+                    continue;
+                }
+                let proton = path.join("proton");
+                let executable = std::fs::metadata(&proton)
+                    .map(|metadata| {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            metadata.permissions().mode() & 0o111 != 0
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            metadata.is_file()
+                        }
+                    })
+                    .unwrap_or(false);
+                if !executable {
+                    continue;
+                }
+                let resolved = path
+                    .canonicalize()
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned();
+                if seen.insert(resolved.clone()) {
+                    found.push(resolved);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Choose a default Proton install, preferring Proton Experimental, then
+/// GE-Proton, then other Proton builds (avoiding stable Proton 11.0 when
+/// another build is available, since Darner crashes on NVIDIA under 11.0-3).
+pub fn preferred_proton(candidates: &[String]) -> Option<String> {
+    let pick = |pred: &dyn Fn(&str) -> bool| {
+        candidates
+            .iter()
+            .find(|path| {
+                let name = Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                pred(&name)
+            })
+            .cloned()
+    };
+    pick(&|n| n.contains("experimental"))
+        .or_else(|| pick(&|n| n.contains("ge-proton")))
+        .or_else(|| pick(&|n| n.contains("cachyos")))
+        .or_else(|| pick(&|n| !n.starts_with("proton 11.0")))
+        .or_else(|| candidates.first().cloned())
+}
+
+pub fn direct_proton_runner_argv(values: &BuildValues) -> Vec<String> {
+    if let Some(umu) = which_program("umu-run") {
+        return vec![umu.to_string_lossy().into_owned()];
+    }
+    let proton_dir = if !values.proton.trim().is_empty() {
+        Some(expand(&values.proton))
+    } else {
+        preferred_proton(&detect_protons()).map(PathBuf::from)
+    };
+    if let Some(dir) = proton_dir {
+        return vec![
+            dir.join("proton").to_string_lossy().into_owned(),
+            "waitforexitandrun".to_string(),
+        ];
+    }
+    vec!["umu-run".to_string()]
+}
+
 fn resolve_windows_game_exe(game_path: &str) -> String {
     let trimmed = game_path.trim();
     if trimmed.is_empty() {
@@ -1480,6 +1729,7 @@ pub fn build_command_for_os(
     on_windows: bool,
 ) -> Vec<String> {
     let native = build.is_native();
+    let direct_proton = build.uses_direct_proton(on_windows);
     let direct_win_aot =
         !native && on_windows && !dry && build_win_game_program(build, values).is_some();
     let mut cmd = if native {
@@ -1500,6 +1750,24 @@ pub fn build_command_for_os(
             "run".to_string(),
             resolve_windows_game_exe(game_path),
         ];
+        if !dry {
+            command.push("--execute".to_string());
+        }
+        command
+    } else if direct_proton {
+        let exe = build_program_for_os(build, values, false)
+            .to_string_lossy()
+            .into_owned();
+        let resolved_game = resolve_windows_game_exe(game_path);
+        let wine_game = if resolved_game.is_empty() {
+            String::new()
+        } else {
+            to_wine_path(Path::new(&resolved_game))
+        };
+        let mut command = direct_proton_runner_argv(values);
+        command.push(exe);
+        command.push("run".to_string());
+        command.push(wine_game);
         if !dry {
             command.push("--execute".to_string());
         }
