@@ -2180,6 +2180,7 @@ impl App {
             let name = build.name.clone();
             let id = build.id.clone();
             self.ui.updating_build = Some(id.clone());
+            self.ui.log_open = true;
             self.ui.status = format!("Updating {name}...");
             self.ui
                 .push_log(format!("[updater] Running {name} updater"));

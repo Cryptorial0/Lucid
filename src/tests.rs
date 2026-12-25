@@ -911,6 +911,8 @@ fn default_registry_has_live_release_sources() {
     let pengvin = find("pengvin");
     assert!(pengvin.update.repo.is_empty());
     assert!(!pengvin.update.command.is_empty());
+    assert!(pengvin.update.command.contains("rad node connect"));
+    assert!(pengvin.update.command.contains("pengvin\" update"));
     assert!(pengvin.has_update());
     assert!(pengvin.can_auto_install());
     assert_eq!(pengvin.portwatch, "pengvin");
