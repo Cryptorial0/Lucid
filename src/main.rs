@@ -1239,7 +1239,8 @@ impl App {
             Action::DeleteBuild {
                 build_id,
                 remove_entry,
-            } => self.delete_build_by_id(&build_id, remove_entry),
+                delete_unshared,
+            } => self.delete_build_by_id(&build_id, remove_entry, delete_unshared),
             Action::BackupNow => self.backup_now(),
             Action::RestorePrompt => self.restore_prompt(),
             Action::Restore(path) => self.restore_now(path),
@@ -1985,7 +1986,7 @@ impl App {
         }
     }
 
-    fn delete_build_by_id(&mut self, build_id: &str, remove_entry: bool) {
+    fn delete_build_by_id(&mut self, build_id: &str, remove_entry: bool, delete_unshared: bool) {
         if self.ui.running {
             self.show_alert("Busy", "Stop the game before deleting a build.");
             return;
@@ -2014,7 +2015,25 @@ impl App {
         let values = self.core.values(&build.id);
         let target = model::build_path(&build, &values);
         let exists = fs::symlink_metadata(&target).is_ok();
-        if !exists && remove_entry {
+        let home = model::home_dir();
+        let saves_dir = self.core.saves_dir();
+        let data_dir = self.core.data_dir.clone();
+        let game_path = self.core.settings.game_path.clone();
+        let extras = if delete_unshared {
+            model::unshared_cleanup_paths(
+                &build,
+                &self.core.builds,
+                &|id| self.core.values(id),
+                &saves_dir,
+                &data_dir,
+                &home,
+                &game_path,
+                cfg!(windows),
+            )
+        } else {
+            Vec::new()
+        };
+        if !exists && extras.is_empty() && remove_entry {
             let _ = self.tx.send(Event::BuildDeleted {
                 build_id: build.id,
                 remove_entry,
@@ -2023,9 +2042,6 @@ impl App {
             self.ctx.request_repaint();
             return;
         }
-        let home = model::home_dir();
-        let saves_dir = self.core.saves_dir();
-        let game_path = self.core.settings.game_path.clone();
         let name = build.name.clone();
         let id = build.id.clone();
         self.ui.delete_prompt = None;
@@ -2038,7 +2054,20 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let result = model::delete_build_files(&target, &home, &saves_dir, &game_path);
+            let mut removed = Vec::new();
+            let result = (|| -> Result<Vec<PathBuf>, String> {
+                if exists {
+                    removed.extend(model::delete_build_files(
+                        &target, &home, &saves_dir, &game_path,
+                    )?);
+                }
+                if !extras.is_empty() {
+                    removed.extend(model::delete_build_extras(
+                        &extras, &home, &saves_dir, &game_path,
+                    )?);
+                }
+                Ok(removed)
+            })();
             let _ = tx.send(Event::BuildDeleted {
                 build_id: id,
                 remove_entry,
@@ -2821,6 +2850,7 @@ fn detect_exe_hint(path: &Path) -> Option<String> {
         "kovak.exe",
         "darner.exe",
         "suspect-native.exe",
+        "native/coroq-engine.exe",
     ] {
         if path.join(preferred).is_file() {
             return Some(preferred.to_string());
@@ -2875,6 +2905,11 @@ fn detect_template(path: &Path) -> String {
     }
     if names.iter().any(|name| name.contains("suspect")) {
         return "suspect".to_string();
+    }
+    if names.iter().any(|name| name.contains("coroq"))
+        || path.join("native").join("coroq-engine.exe").is_file()
+    {
+        return "coroq".to_string();
     }
     if names.iter().any(|name| name.contains("hustler"))
         || (names.iter().any(|name| name.contains("larpsandwich"))

@@ -455,12 +455,13 @@ impl UpdateSpec {
     }
 
     pub fn effective_clear_cache(&self) -> &[String] {
-        #[cfg(windows)]
-        {
-            return &self.win_clear_cache;
-        }
-        #[cfg(not(windows))]
-        {
+        self.effective_clear_cache_for_os(cfg!(windows))
+    }
+
+    pub fn effective_clear_cache_for_os(&self, on_windows: bool) -> &[String] {
+        if on_windows {
+            &self.win_clear_cache
+        } else {
             &self.clear_cache
         }
     }
@@ -796,24 +797,34 @@ pub fn validate_delete_target(
     saves_dir: &Path,
     game_path: &str,
 ) -> Result<(), String> {
-    if build_dir.as_os_str().is_empty() {
+    validate_delete_path(build_dir, home, saves_dir, game_path, false)
+}
+
+fn validate_delete_path(
+    target_path: &Path,
+    home: &Path,
+    saves_dir: &Path,
+    game_path: &str,
+    allow_file: bool,
+) -> Result<(), String> {
+    if target_path.as_os_str().is_empty() {
         return Err("Build path is empty.".to_string());
     }
-    if build_dir.parent().is_none() {
+    if target_path.parent().is_none() {
         return Err(format!(
             "Refusing to delete root path {}",
-            build_dir.display()
+            target_path.display()
         ));
     }
-    let meta = std::fs::symlink_metadata(build_dir)
-        .map_err(|err| format!("{}: {err}", build_dir.display()))?;
-    if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+    let meta = std::fs::symlink_metadata(target_path)
+        .map_err(|err| format!("{}: {err}", target_path.display()))?;
+    if !allow_file && !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
         return Err(format!(
             "Refusing to delete non-directory path {}",
-            build_dir.display()
+            target_path.display()
         ));
     }
-    let target = normalize_for_compare(build_dir);
+    let target = normalize_for_compare(target_path);
     let mut protected: Vec<(&str, PathBuf)> = vec![
         ("home directory", home.to_path_buf()),
         ("saves directory", saves_dir.to_path_buf()),
@@ -833,7 +844,7 @@ pub fn validate_delete_target(
         if target == guard {
             return Err(format!(
                 "Refusing to delete {label} ({}).",
-                build_dir.display()
+                target_path.display()
             ));
         }
         let prefix = if target.ends_with('/') {
@@ -844,7 +855,7 @@ pub fn validate_delete_target(
         if guard.starts_with(&prefix) {
             return Err(format!(
                 "Refusing to delete {} because it contains your {label} ({}).",
-                build_dir.display(),
+                target_path.display(),
                 guard_path.display()
             ));
         }
@@ -903,6 +914,164 @@ pub fn delete_build_files(
         std::fs::remove_dir_all(build_dir)
             .map_err(|err| format!("remove {}: {err}", build_dir.display()))?;
         removed.push(build_dir.to_path_buf());
+    }
+    Ok(removed)
+}
+
+/// Collect existing caches, prefixes, isolated data directories, and logs that
+/// belong exclusively to `build` (never referenced by any other build, and
+/// never overlapping `home`, `saves_dir`, or `game_path`).
+#[allow(clippy::too_many_arguments)]
+pub fn unshared_cleanup_paths(
+    build: &Build,
+    builds: &[Build],
+    values_for: &dyn Fn(&str) -> BuildValues,
+    saves_dir: &Path,
+    data_dir: &Path,
+    home: &Path,
+    game_path: &str,
+    on_windows: bool,
+) -> Vec<PathBuf> {
+    use std::collections::BTreeSet;
+    let mut shared = BTreeSet::new();
+    for other in builds {
+        if other.id == build.id {
+            continue;
+        }
+        let ovals = values_for(&other.id);
+        let oprefix = if ovals.prefix.trim().is_empty() {
+            other.prefix_default.trim()
+        } else {
+            ovals.prefix.trim()
+        };
+        if !on_windows && !oprefix.is_empty() {
+            shared.insert(normalize_for_compare(&expand(oprefix)));
+        }
+        for cache in other.update.effective_clear_cache_for_os(on_windows) {
+            shared.insert(normalize_for_compare(&expand(cache)));
+        }
+        if other.data_mode.trim() == "isolated" {
+            let other_data = effective_build_data_dir(other, &ovals, saves_dir, on_windows);
+            shared.insert(normalize_for_compare(&other_data));
+        }
+        let obuild_dir = build_path(other, &ovals);
+        if !obuild_dir.as_os_str().is_empty() {
+            shared.insert(normalize_for_compare(&obuild_dir));
+        }
+    }
+
+    let values = values_for(&build.id);
+    let build_dir = build_path(build, &values);
+    let build_dir_norm = if build_dir.as_os_str().is_empty() {
+        String::new()
+    } else {
+        normalize_for_compare(&build_dir)
+    };
+    let mut candidates = Vec::new();
+
+    for cache in build.update.effective_clear_cache_for_os(on_windows) {
+        candidates.push(expand(cache));
+    }
+
+    if build.data_mode.trim() == "isolated" {
+        let isolated = effective_build_data_dir(build, &values, saves_dir, on_windows);
+        if normalize_for_compare(&isolated) != normalize_for_compare(saves_dir) {
+            candidates.push(isolated);
+        }
+    }
+
+    if !on_windows {
+        let prefix = if values.prefix.trim().is_empty() {
+            build.prefix_default.trim()
+        } else {
+            values.prefix.trim()
+        };
+        if !prefix.is_empty() {
+            candidates.push(expand(prefix));
+        }
+    }
+
+    if on_windows {
+        let local = data_home();
+        match build.id.as_str() {
+            "darner" => candidates.push(local.join("darner").join("cache-next")),
+            "suspect" => candidates.push(local.join("suspect-native").join("cache-next")),
+            "larp-more-better" => candidates.push(local.join("larp-more-better")),
+            _ => {}
+        }
+    } else if build.id == "pengvin" {
+        if let Some(root) = build_dir.parent() {
+            for sub in ["build", "staging", "deps", "mods", "versions"] {
+                candidates.push(root.join(sub));
+            }
+        }
+    }
+
+    candidates.push(data_dir.join("logs").join(format!("{}.log", build.id)));
+
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
+    for path in candidates {
+        if std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        if validate_delete_path(&path, home, saves_dir, game_path, true).is_err() {
+            continue;
+        }
+        let norm = normalize_for_compare(&path);
+        // Skip paths already inside build_dir (removed with build_dir itself).
+        if !build_dir_norm.is_empty()
+            && (norm == build_dir_norm
+                || norm.starts_with(&format!("{}/", build_dir_norm.trim_end_matches('/'))))
+        {
+            continue;
+        }
+        // Skip any path referenced by another build (or containing/inside it).
+        let is_shared = shared.iter().any(|other| {
+            norm == *other
+                || norm.starts_with(&format!("{}/", other.trim_end_matches('/')))
+                || other.starts_with(&format!("{}/", norm.trim_end_matches('/')))
+        });
+        if is_shared || !seen.insert(norm) {
+            continue;
+        }
+        result.push(path);
+    }
+    result
+}
+
+/// Safely remove unshared cleanup files/folders returned by [`unshared_cleanup_paths`].
+pub fn delete_build_extras(
+    paths: &[PathBuf],
+    home: &Path,
+    saves_dir: &Path,
+    game_path: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut removed = Vec::new();
+    for path in paths {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        validate_delete_path(path, home, saves_dir, game_path, true)?;
+        if meta.file_type().is_symlink() {
+            #[cfg(windows)]
+            let res = if path.is_dir() {
+                std::fs::remove_dir(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            #[cfg(not(windows))]
+            let res = std::fs::remove_file(path);
+            res.map_err(|err| format!("remove {}: {err}", path.display()))?;
+        } else if meta.is_dir() {
+            crate::saves::unlink_junctions_under(path);
+            std::fs::remove_dir_all(path)
+                .map_err(|err| format!("remove {}: {err}", path.display()))?;
+        } else {
+            std::fs::remove_file(path)
+                .map_err(|err| format!("remove {}: {err}", path.display()))?;
+        }
+        removed.push(path.clone());
     }
     Ok(removed)
 }

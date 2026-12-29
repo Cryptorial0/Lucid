@@ -155,6 +155,7 @@ pub enum Action {
     DeleteBuild {
         build_id: String,
         remove_entry: bool,
+        delete_unshared: bool,
     },
     BackupNow,
     RestorePrompt,
@@ -224,6 +225,7 @@ pub struct UiState {
     pub updating_build: Option<String>,
     pub delete_prompt: Option<String>,
     pub delete_remove_entry: bool,
+    pub delete_unshared: bool,
     pub deleting_build: Option<String>,
     pub add_build: Option<AddBuildDraft>,
     pub saves_info: Option<String>,
@@ -283,6 +285,7 @@ impl UiState {
             updating_build: None,
             delete_prompt: None,
             delete_remove_entry: false,
+            delete_unshared: true,
             deleting_build: None,
             add_build: None,
             saves_info: None,
@@ -2622,6 +2625,7 @@ fn draw_overview(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build:
                     ));
                 if ui.add_enabled(can_delete, delete_btn).clicked() {
                     state.delete_remove_entry = is_custom;
+                    state.delete_unshared = true;
                     state.delete_prompt = Some(build.id.clone());
                 }
             });
@@ -3527,6 +3531,16 @@ fn draw_delete_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
     let target = model::build_path(build, &values);
     let target_exists = std::fs::symlink_metadata(&target).is_ok();
     let is_custom = model::entry_template(crate::DEFAULT_REGISTRY, &build.id).is_none();
+    let extras = model::unshared_cleanup_paths(
+        build,
+        &core.builds,
+        &|id| core.values(id),
+        &core.saves_dir(),
+        &core.data_dir,
+        &model::home_dir(),
+        &core.settings.game_path,
+        cfg!(windows),
+    );
     let name = build.name.clone();
     let mut confirm = false;
     let mut cancel = false;
@@ -3543,9 +3557,26 @@ fn draw_delete_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
             } else {
                 ui.label(format!("No installed folder found for {name}."));
             }
+            if !extras.is_empty() {
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut state.delete_unshared,
+                    "Also delete unshared cache, prefix, and logs",
+                );
+                if state.delete_unshared {
+                    for extra in &extras {
+                        ui.label(
+                            RichText::new(format!("  {}", extra.display()))
+                                .size(11.0)
+                                .color(MUTED)
+                                .monospace(),
+                        );
+                    }
+                }
+            }
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Shared saves and backups will not be deleted.")
+                RichText::new("Shared saves, backups, and folders used by other builds are kept.")
                     .size(12.0)
                     .color(MUTED),
             );
@@ -3558,7 +3589,7 @@ fn draw_delete_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let label = if target_exists {
+                let label = if target_exists || (!extras.is_empty() && state.delete_unshared) {
                     "Delete"
                 } else {
                     "Remove entry"
@@ -3566,7 +3597,13 @@ fn draw_delete_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
                 let btn = egui::Button::new(RichText::new(label).color(Color32::WHITE))
                     .fill(ACCENT)
                     .stroke(Stroke::NONE);
-                if ui.add_enabled(target_exists || is_custom, btn).clicked() {
+                if ui
+                    .add_enabled(
+                        target_exists || is_custom || (!extras.is_empty() && state.delete_unshared),
+                        btn,
+                    )
+                    .clicked()
+                {
                     confirm = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -3576,10 +3613,12 @@ fn draw_delete_prompt(ctx: &egui::Context, core: &Core, state: &mut UiState) {
         });
     if confirm {
         let remove_entry = is_custom && state.delete_remove_entry;
+        let delete_unshared = !extras.is_empty() && state.delete_unshared;
         state.delete_prompt = None;
         state.actions.push(Action::DeleteBuild {
             build_id: build.id.clone(),
             remove_entry,
+            delete_unshared,
         });
     } else if cancel {
         state.delete_prompt = None;

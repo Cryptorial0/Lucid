@@ -383,6 +383,32 @@
       },
       "version": {"file": "BUILD.txt", "regex": "(v?\\d+\\.\\d+\\.\\d+)"}
     },
+    "coroq": {
+      "id": "coroq",
+      "name": "Coroq",
+      "order": 48,
+      "path": "~/Downloads/Compressed/Coroq",
+      "linux_dir": "linux",
+      "exe_hint": "native/coroq-engine.exe",
+      "win_launcher_exe": "Coroq.exe",
+      "portwatch": "coroq",
+      "platforms": ["windows"],
+      "env_prefix": "COROQ",
+      "prefix_default": "",
+      "env": {},
+      "options": [],
+      "download": {
+        "repo": "https://git.gtahub.st/InternalEXE/coroq",
+        "asset_glob": "Coroq-windows-x64.zip"
+      },
+      "update": {
+        "repo": "https://git.gtahub.st/InternalEXE/coroq",
+        "asset_glob": "Coroq-windows-x64.zip",
+        "preserve": [],
+        "clear_cache": []
+      },
+      "version": {"file": "CHANGELOG.md", "regex": "v?(\\d+\\.\\d+\\.\\d+)"}
+    },
     "pengvin": {
       "id": "pengvin",
       "name": "PengVIn",

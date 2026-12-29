@@ -140,6 +140,7 @@ fn registry_merges_overlay_and_adds_builds() {
             "kovak",
             "darner",
             "suspect",
+            "coroq",
             "pengvin"
         ]
     );
@@ -168,7 +169,7 @@ fn registry_merges_overlay_and_adds_builds() {
 fn default_registry_is_valid() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
-    assert_eq!(registry.builds.len(), 10);
+    assert_eq!(registry.builds.len(), 11);
     for build in &registry.builds {
         assert!(!build.path.is_empty());
         assert!(!build.linux_dir.is_empty());
@@ -934,6 +935,16 @@ fn default_registry_has_live_release_sources() {
     assert_eq!(suspect.portwatch, "suspect");
     assert!(suspect.supported_on_os("windows"));
     assert!(suspect.supported_on_os("linux"));
+    let coroq = find("coroq");
+    assert!(coroq.download_available());
+    assert_eq!(coroq.download.repo, "https://git.gtahub.st/InternalEXE/coroq");
+    assert_eq!(coroq.download.asset_glob, "Coroq-windows-x64.zip");
+    assert_eq!(coroq.update.repo, coroq.download.repo);
+    assert_eq!(coroq.exe_hint, "native/coroq-engine.exe");
+    assert_eq!(coroq.win_launcher_exe, "Coroq.exe");
+    assert_eq!(coroq.portwatch, "coroq");
+    assert!(coroq.supported_on_os("windows"));
+    assert!(!coroq.supported_on_os("linux"));
     let pengvin = find("pengvin");
     assert!(pengvin.update.repo.is_empty());
     assert!(!pengvin.update.command.is_empty());
@@ -995,7 +1006,8 @@ fn platform_support_filters_linux_and_windows_builds() {
             "vodka-rdna",
             "kovak",
             "darner",
-            "suspect"
+            "suspect",
+            "coroq"
         ]
     );
 
@@ -1499,7 +1511,7 @@ fn core_loads_registry_and_shared_saves() {
         vec![legacy],
         false,
     );
-    assert_eq!(core.builds.len(), 10);
+    assert_eq!(core.builds.len(), 11);
     assert_eq!(core.settings.current_build, "larp");
     assert!(core
         .saves_dir()
@@ -2145,6 +2157,7 @@ fn gui_launcher_commands_and_default_skip_launcher() {
         ("tequila", "tequila-launcher.exe"),
         ("vodka-rdna", "vodka-launcher.exe"),
         ("kovak", "kovak-launcher.exe"),
+        ("coroq", "Coroq.exe"),
     ] {
         let build = find(id);
         assert!(build.has_gui_launcher_for_os(true), "{id}");
@@ -2225,6 +2238,12 @@ fn suggest_launcher_issue_url_and_detect_template() {
     fs::create_dir_all(&suspect).unwrap();
     fs::write(suspect.join("suspect-native.exe"), b"MZ").unwrap();
     assert_eq!(crate::detect_template(&suspect), "suspect");
+
+    let coroq = temp.path.join("Coroq");
+    fs::create_dir_all(coroq.join("native")).unwrap();
+    fs::write(coroq.join("Coroq.exe"), b"MZ").unwrap();
+    fs::write(coroq.join("native").join("coroq-engine.exe"), b"MZ").unwrap();
+    assert_eq!(crate::detect_template(&coroq), "coroq");
 
     let tequila = temp.path.join("Tequila");
     fs::create_dir_all(&tequila).unwrap();
@@ -3307,4 +3326,91 @@ fn live_verify_suspect_and_tequila() {
     assert!(!ver.is_empty(), "tequila version failed to parse from CHANGELOG.md");
     assert_eq!(crate::detect_template(&tequila_dest), "tequila");
     eprintln!("[tequila] OK tag={tequila_tag} parsed_version={ver}");
+}
+
+#[test]
+fn unshared_cleanup_skips_shared_paths_and_deletes_only_build_owned_extras() {
+    let temp = temp("unshared-cleanup");
+    let home = temp.path.join("home");
+    let data_dir = temp.path.join("data");
+    let saves_dir = data_dir.join("saves");
+    let shared_pfx = temp.path.join("shared-pfx");
+    let unique_pfx = temp.path.join("unique-pfx");
+    let shared_cache = temp.path.join("shared-cache");
+    let unique_cache = temp.path.join("unique-cache");
+    let isolated_data = data_dir.join("build-data").join("solo");
+    let log_file = data_dir.join("logs").join("solo.log");
+    let build_dir = temp.path.join("builds").join("solo");
+    for d in [
+        &home,
+        &saves_dir,
+        &shared_pfx,
+        &unique_pfx,
+        &shared_cache,
+        &unique_cache,
+        &isolated_data,
+        &build_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::create_dir_all(log_file.parent().unwrap()).unwrap();
+    fs::write(&log_file, b"log").unwrap();
+    fs::write(saves_dir.join("slot0.sav"), b"keep-me").unwrap();
+
+    let mut solo = model::Build::default();
+    solo.id = "solo".to_string();
+    solo.path = build_dir.to_string_lossy().into_owned();
+    solo.prefix_default = unique_pfx.to_string_lossy().into_owned();
+    solo.data_mode = "isolated".to_string();
+    solo.linux_proton = true;
+    solo.update.clear_cache = vec![
+        unique_cache.to_string_lossy().into_owned(),
+        shared_cache.to_string_lossy().into_owned(),
+    ];
+
+    let mut buddy = model::Build::default();
+    buddy.id = "buddy".to_string();
+    buddy.prefix_default = shared_pfx.to_string_lossy().into_owned();
+    buddy.update.clear_cache = vec![shared_cache.to_string_lossy().into_owned()];
+
+    let builds = vec![solo.clone(), buddy];
+    let extras = model::unshared_cleanup_paths(
+        &solo,
+        &builds,
+        &|_| model::BuildValues::default(),
+        &saves_dir,
+        &data_dir,
+        &home,
+        "",
+        false,
+    );
+    assert!(extras.contains(&unique_pfx), "{extras:?}");
+    assert!(extras.contains(&unique_cache), "{extras:?}");
+    assert!(extras.contains(&isolated_data), "{extras:?}");
+    assert!(extras.contains(&log_file), "{extras:?}");
+    assert!(!extras.contains(&shared_cache), "{extras:?}");
+    assert!(!extras.contains(&shared_pfx), "{extras:?}");
+    assert!(!extras.contains(&saves_dir), "{extras:?}");
+
+    #[cfg(unix)]
+    {
+        let shared_sub = saves_dir.join("7952987A").join("saves");
+        fs::create_dir_all(&shared_sub).unwrap();
+        fs::write(shared_sub.join("save.dat"), b"safe").unwrap();
+        fs::create_dir_all(isolated_data.join("7952987A")).unwrap();
+        std::os::unix::fs::symlink(&shared_sub, isolated_data.join("7952987A").join("saves"))
+            .unwrap();
+    }
+
+    let removed = model::delete_build_extras(&extras, &home, &saves_dir, "").unwrap();
+    assert_eq!(removed.len(), extras.len());
+    assert!(!unique_pfx.exists());
+    assert!(!unique_cache.exists());
+    assert!(!isolated_data.exists());
+    assert!(!log_file.exists());
+    assert!(shared_cache.is_dir());
+    assert!(shared_pfx.is_dir());
+    assert!(saves_dir.join("slot0.sav").is_file());
+    #[cfg(unix)]
+    assert!(saves_dir.join("7952987A").join("saves").join("save.dat").is_file());
 }
