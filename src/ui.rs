@@ -1543,7 +1543,11 @@ fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
     });
 
     if let Some(profile) = state.system_profile.clone() {
-        if let Some(rec) = crate::sysinfo::recommend_build(&profile, &core.builds) {
+        if let Some(rec) = crate::sysinfo::recommend_build_with_portwatch(
+            &profile,
+            &core.builds,
+            state.portwatch.as_ref(),
+        ) {
             ui.add_space(10.0);
             draw_recommendation_card(ui, &profile, &rec, state);
         }
@@ -1701,7 +1705,8 @@ fn draw_recommendation_card(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "RECOMMENDED FOR THIS PC  ·  {}",
+                        "{}  ·  {}",
+                        rec.source_label,
                         profile.summary_line()
                     ))
                     .size(10.5)
@@ -1723,6 +1728,19 @@ fn draw_recommendation_card(
                         state.page = Page::Build;
                         state.tab = Tab::Play;
                         state.actions.push(Action::SwitchBuild(rec.build_id.clone()));
+                    }
+                    if let Some(url) = &rec.fps_url {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("FPS estimator").size(11.5).color(MUTED),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            state.actions.push(Action::OpenUrl(url.clone()));
+                        }
                     }
                 });
             });

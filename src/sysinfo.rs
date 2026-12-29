@@ -58,6 +58,8 @@ pub struct BuildRecommendation {
     pub build_name: String,
     pub reason: String,
     pub runner_up: Option<String>,
+    pub source_label: String,
+    pub fps_url: Option<String>,
 }
 
 pub fn detect() -> SystemProfile {
@@ -322,9 +324,20 @@ fn is_rtx_40_or_50(gpu_name: &str) -> bool {
     lower.contains("rtx 40") || lower.contains("rtx 50")
 }
 
+#[cfg(test)]
 pub fn recommend_build(
     profile: &SystemProfile,
     builds: &[Build],
+) -> Option<BuildRecommendation> {
+    recommend_build_with_portwatch(profile, builds, None)
+}
+
+/// Prefer live PortWatch Lab buckets and `/api/lab/samples` FPS estimates when
+/// available, falling back to static hardware rules when offline.
+pub fn recommend_build_with_portwatch(
+    profile: &SystemProfile,
+    builds: &[Build],
+    snapshot: Option<&crate::portwatch::Snapshot>,
 ) -> Option<BuildRecommendation> {
     let supported: Vec<&Build> = builds
         .iter()
@@ -333,6 +346,169 @@ pub fn recommend_build(
     if supported.is_empty() {
         return None;
     }
+
+    if let Some(snap) = snapshot {
+        let vendor_label = match profile.gpu_vendor {
+            GpuVendor::Nvidia => Some("NVIDIA"),
+            GpuVendor::Amd => Some("AMD"),
+            GpuVendor::Intel => Some("Intel"),
+            GpuVendor::Unknown => None,
+        };
+        let os_label = match profile.os.as_str() {
+            "windows" => "Windows",
+            "linux" => "Linux",
+            other => other,
+        };
+        struct Candidate<'a> {
+            build: &'a Build,
+            pw_id: String,
+            rank_score: f64,
+            lab_score: f64,
+            fps: Option<f64>,
+            low_1pct: Option<f64>,
+            sample_count: Option<usize>,
+            bucket_label: Option<String>,
+            testers: u64,
+            crashes: Option<f64>,
+            matched_gpu: Option<String>,
+        }
+        let mut ranked: Vec<Candidate<'_>> = Vec::new();
+        for build in &supported {
+            let pw_id = build.portwatch.trim();
+            if pw_id.is_empty() {
+                continue;
+            }
+            let Some(stats) = snap.build_stats(pw_id) else {
+                continue;
+            };
+            let bucket_key_pair = vendor_label.map(|v| format!("{v}+{os_label}"));
+            let (bucket_label, bucket) = bucket_key_pair
+                .as_deref()
+                .and_then(|k| stats.buckets.get(k).map(|b| (Some(format!("{}, {os_label}", vendor_label.unwrap())), b)))
+                .or_else(|| stats.buckets.get(os_label).map(|b| (Some(os_label.to_string()), b)))
+                .or_else(|| vendor_label.and_then(|v| stats.buckets.get(v).map(|b| (Some(v.to_string()), b))))
+                .map(|(lbl, b)| (lbl, Some(b)))
+                .unwrap_or((None, None));
+            let est = snap.samples.as_ref().and_then(|samples| {
+                crate::portwatch::estimate_fps_for_build(
+                    samples,
+                    pw_id,
+                    &profile.gpu_name,
+                    profile.cpu_name.as_deref(),
+                    profile.ram_gb,
+                    &profile.os,
+                )
+            });
+            let lab_score = bucket
+                .and_then(|b| b.lab.as_ref().map(|l| l.score))
+                .unwrap_or_else(|| stats.lab_score());
+            if lab_score <= 0.0 && est.is_none() {
+                continue;
+            }
+            let testers = bucket.map(|b| b.testers).unwrap_or(stats.testers);
+            let crashes = bucket
+                .and_then(|b| b.crashes_per_hour)
+                .or(stats.crashes_per_hour);
+            let fps = est
+                .as_ref()
+                .map(|e| e.fps)
+                .or_else(|| bucket.map(|b| b.gta.fps).filter(|f| *f > 0.0))
+                .or_else(|| (stats.gta.fps > 0.0).then_some(stats.gta.fps));
+            let low_1pct = est.as_ref().and_then(|e| e.low_1pct);
+            let sample_count = est.as_ref().map(|e| e.samples);
+            let matched_gpu = est.as_ref().and_then(|e| e.matched_gpu.clone());
+
+            let mut rank_score = lab_score;
+            if let Some(f) = fps {
+                rank_score += (f * 0.1).min(6.0);
+            }
+            if let Some(c) = crashes {
+                rank_score -= (c * 2.0).min(8.0);
+            }
+            if bucket_label
+                .as_deref()
+                .map(|l| l.contains(','))
+                .unwrap_or(false)
+            {
+                rank_score += 1.5;
+            }
+            if let Some(sc) = sample_count {
+                rank_score += (sc as f64 * 0.05).min(2.0);
+            }
+            ranked.push(Candidate {
+                build,
+                pw_id: pw_id.to_string(),
+                rank_score,
+                lab_score,
+                fps,
+                low_1pct,
+                sample_count,
+                bucket_label,
+                testers,
+                crashes,
+                matched_gpu,
+            });
+        }
+        ranked.sort_by(|a, b| b.rank_score.total_cmp(&a.rank_score));
+        if let Some(best) = ranked.first() {
+            let runner_up = ranked.get(1).map(|c| c.build.name.clone());
+            let mut details = Vec::new();
+            if let Some(fps) = best.fps {
+                if let Some(low) = best.low_1pct {
+                    details.push(format!("~{fps:.0} FPS (1% low {low:.0})"));
+                } else {
+                    details.push(format!("~{fps:.1} FPS"));
+                }
+            }
+            if best.lab_score > 0.0 {
+                details.push(format!("{:.1}% Lab", best.lab_score));
+            }
+            if let Some(sc) = best.sample_count {
+                details.push(format!("{sc} similar reports"));
+            } else if best.testers > 0 {
+                details.push(format!("{} testers", best.testers));
+            }
+            if let Some(crashes) = best.crashes {
+                details.push(format!("{crashes:.2} crashes/h"));
+            }
+            let scope = best
+                .bucket_label
+                .as_deref()
+                .unwrap_or("PortWatch");
+            let mut reason = if details.is_empty() {
+                format!("Top-ranked build on PortWatch ({scope}).")
+            } else {
+                format!("{scope}: {}.", details.join(", "))
+            };
+            if let Some(gb) = profile.ram_gb {
+                if gb < 16 {
+                    reason.push_str(&format!(
+                        " With {gb} GB RAM, start with Series S mode and Performance upscaling."
+                    ));
+                }
+            }
+            let gpu_for_url = best
+                .matched_gpu
+                .as_deref()
+                .unwrap_or(&profile.gpu_name);
+            let url = crate::portwatch::fps_url(
+                &best.pw_id,
+                gpu_for_url,
+                profile.cpu_name.as_deref(),
+                profile.ram_gb,
+                &profile.os,
+            );
+            return Some(BuildRecommendation {
+                build_id: best.build.id.clone(),
+                build_name: best.build.name.clone(),
+                reason,
+                runner_up,
+                source_label: "PORTWATCH LAB".to_string(),
+                fps_url: Some(url),
+            });
+        }
+    }
+
     let find = |id: &str| supported.iter().copied().find(|b| b.id == id);
 
     let (preferred_order, base_reason, runner_up_order): (&[&str], String, &[&str]) =
@@ -406,6 +582,18 @@ pub fn recommend_build(
         build_name: primary.name.clone(),
         reason,
         runner_up,
+        source_label: "RECOMMENDED FOR THIS PC".to_string(),
+        fps_url: if !primary.portwatch.trim().is_empty() {
+            Some(crate::portwatch::fps_url(
+                primary.portwatch.trim(),
+                &profile.gpu_name,
+                profile.cpu_name.as_deref(),
+                profile.ram_gb,
+                &profile.os,
+            ))
+        } else {
+            None
+        },
     })
 }
 

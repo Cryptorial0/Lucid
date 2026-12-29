@@ -35,6 +35,43 @@ pub struct Snapshot {
     pub mods: ModsFile,
     pub tracker: Tracker,
     pub community: Community,
+    #[serde(default)]
+    pub samples: Option<LabSamples>,
+}
+
+/// Public sample dataset from `GET /api/lab/samples` powering PortWatch `/fps/`.
+/// Each row is `[gpu_idx, cpu_idx, ram_gb, os_id (1=Windows, 2=Linux), reached, fps, low_1pct, flags]`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LabSamples {
+    pub at: i64,
+    pub days: u64,
+    pub gpus: Vec<String>,
+    pub cpus: Vec<String>,
+    pub builds: Vec<SampleBuild>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SampleBuild {
+    pub id: String,
+    pub name: String,
+    pub modes: SampleModes,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SampleModes {
+    #[serde(default)]
+    pub on: Vec<Vec<Option<f64>>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FpsEstimate {
+    pub fps: f64,
+    pub low_1pct: Option<f64>,
+    pub samples: usize,
+    pub matched_gpu: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -342,6 +379,20 @@ pub struct BuildStats {
     pub by_vendor: BTreeMap<String, VendorStats>,
     #[serde(rename = "byOs")]
     pub by_os: BTreeMap<String, VendorStats>,
+    #[serde(default)]
+    pub buckets: BTreeMap<String, BucketStats>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BucketStats {
+    pub lab: Option<LabProgress>,
+    pub gta: GtaProgress,
+    pub testers: u64,
+    #[serde(rename = "worksShare")]
+    pub works_share: Option<f64>,
+    #[serde(rename = "crashesPerHour")]
+    pub crashes_per_hour: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -508,6 +559,7 @@ pub fn parse_snapshot(
         mods,
         tracker,
         community,
+        samples: None,
     })
 }
 
@@ -551,12 +603,246 @@ fn fetch_snapshot() -> Result<Snapshot, String> {
     let mods_json = fetch_text(&agent, &format!("{BASE_URL}/data/mods.json"))?;
     let tracker_json = fetch_text(&agent, &format!("{BASE_URL}/data/tracker.json"))?;
     let community_json = fetch_text(&agent, &format!("{BASE_URL}/data/community.json"))?;
-    parse_snapshot(
+    let mut snapshot = parse_snapshot(
         &mods_json,
         &tracker_json,
         &community_json,
         util::now_epoch(),
-    )
+    )?;
+    snapshot.samples = fetch_text(&agent, &format!("{BASE_URL}/api/lab/samples"))
+        .ok()
+        .and_then(|body| serde_json::from_str::<LabSamples>(&body).ok());
+    Ok(snapshot)
+}
+
+/// Normalize a GPU/CPU label for fuzzy token comparison against PortWatch names.
+fn normalize_hw_tokens(raw: &str) -> Vec<String> {
+    let lower = raw.to_lowercase();
+    let mut cleaned = String::with_capacity(lower.len());
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cleaned.push(ch);
+        } else {
+            cleaned.push(' ');
+        }
+    }
+    cleaned
+        .split_whitespace()
+        .filter(|tok| {
+            !matches!(
+                *tok,
+                "amd"
+                    | "ati"
+                    | "radeon"
+                    | "nvidia"
+                    | "geforce"
+                    | "intel"
+                    | "graphics"
+                    | "processor"
+                    | "core"
+                    | "cpu"
+                    | "gpu"
+                    | "navi"
+                    | "laptop"
+                    | "edition"
+                    | "series"
+                    | "with"
+                    | "gb"
+            )
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn gpu_match_score(user_gpu: &str, sample_gpu: &str) -> Option<f64> {
+    let u = user_gpu.trim().to_lowercase();
+    let s = sample_gpu.trim().to_lowercase();
+    if u.is_empty() || s.is_empty() {
+        return None;
+    }
+    // Exact substring match (e.g. "RX 9070 XT" in "AMD Radeon RX 9070/9070 XT/9070 GRE").
+    if u == s {
+        return Some(1.0);
+    }
+    if u.contains(&s) || s.contains(&u) {
+        return Some(0.9);
+    }
+    let ut = normalize_hw_tokens(&u);
+    let st = normalize_hw_tokens(&s);
+    if ut.is_empty() || st.is_empty() {
+        return None;
+    }
+    // Require exact model number token match (e.g. "9070", "4080", "5070", "7900").
+    let u_num = ut.iter().find(|t| t.chars().all(|c| c.is_ascii_digit()) && t.len() >= 3);
+    let s_num = st.iter().find(|t| t.chars().all(|c| c.is_ascii_digit()) && t.len() >= 3);
+    if let (Some(un), Some(sn)) = (u_num, s_num) {
+        if un != sn {
+            return None;
+        }
+        let overlap = st.iter().filter(|t| ut.contains(t)).count() as f64;
+        let denom = st.len().max(1) as f64;
+        return Some((0.55 + 0.35 * (overlap / denom)).min(0.95));
+    }
+    None
+}
+
+fn weighted_median(pairs: &mut Vec<(f64, f64)>) -> Option<f64> {
+    pairs.retain(|(v, w)| v.is_finite() && *v > 0.0 && w.is_finite() && *w > 0.0);
+    if pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: f64 = pairs.iter().map(|(_, w)| *w).sum();
+    let half = total * 0.5;
+    let mut acc = 0.0;
+    for (v, w) in pairs.iter() {
+        acc += *w;
+        if acc >= half {
+            return Some(*v);
+        }
+    }
+    pairs.last().map(|(v, _)| *v)
+}
+
+/// Estimate expected FPS for `portwatch_id` using PortWatch's `/api/lab/samples`.
+pub fn estimate_fps_for_build(
+    samples: &LabSamples,
+    portwatch_id: &str,
+    gpu_name: &str,
+    cpu_name: Option<&str>,
+    ram_gb: Option<u64>,
+    os: &str,
+) -> Option<FpsEstimate> {
+    let build = samples.builds.iter().find(|b| b.id == portwatch_id)?;
+    let target_os_code = match os.to_ascii_lowercase().as_str() {
+        "windows" => 1.0,
+        "linux" => 2.0,
+        _ => 0.0,
+    };
+    let cpu_tokens = cpu_name.map(normalize_hw_tokens).unwrap_or_default();
+    let mut fps_pairs: Vec<(f64, f64)> = Vec::new();
+    let mut low_pairs: Vec<(f64, f64)> = Vec::new();
+    let mut best_gpu: Option<(f64, String)> = None;
+
+    for row in &build.modes.on {
+        if row.len() < 7 {
+            continue;
+        }
+        let Some(gpu_idx) = row[0].map(|v| v as isize) else {
+            continue;
+        };
+        let cpu_idx = row[1].map(|v| v as isize).unwrap_or(-1);
+        let sample_ram = row[2].unwrap_or(0.0);
+        let sample_os = row[3].unwrap_or(0.0);
+        let reached = row[4].unwrap_or(0.0);
+        let Some(fps) = row[5] else {
+            continue;
+        };
+        let low = row[6].unwrap_or(0.0);
+        if reached < 4.0 || !fps.is_finite() || fps <= 0.0 || gpu_idx < 0 {
+            continue;
+        }
+        let Some(sample_gpu) = samples.gpus.get(gpu_idx as usize) else {
+            continue;
+        };
+        let Some(gpu_sim) = gpu_match_score(gpu_name, sample_gpu) else {
+            continue;
+        };
+        let mut weight = gpu_sim;
+        if target_os_code > 0.0 {
+            weight *= if (sample_os - target_os_code).abs() < 0.1 {
+                1.0
+            } else {
+                0.25
+            };
+        }
+        if let Some(target_ram) = ram_gb {
+            if sample_ram > 0.0 && target_ram > 0 {
+                let tr = target_ram.min(48) as f64;
+                let sr = sample_ram.min(48.0);
+                weight *= (tr.min(sr) / tr.max(sr)).clamp(0.4, 1.0);
+            }
+        }
+        if !cpu_tokens.is_empty() && cpu_idx >= 0 {
+            if let Some(sample_cpu) = samples.cpus.get(cpu_idx as usize) {
+                let st = normalize_hw_tokens(sample_cpu);
+                let hits = st.iter().filter(|t| cpu_tokens.contains(t)).count();
+                if hits >= 2 {
+                    weight *= 1.25;
+                } else if hits == 1 {
+                    weight *= 1.05;
+                }
+            }
+        }
+        fps_pairs.push((fps, weight));
+        if low.is_finite() && low > 0.0 {
+            low_pairs.push((low, weight));
+        }
+        if best_gpu
+            .as_ref()
+            .map(|(best, _)| gpu_sim > *best)
+            .unwrap_or(true)
+        {
+            best_gpu = Some((gpu_sim, sample_gpu.clone()));
+        }
+    }
+
+    if fps_pairs.is_empty() {
+        return None;
+    }
+    let count = fps_pairs.len();
+    let fps = weighted_median(&mut fps_pairs)?;
+    let low_1pct = weighted_median(&mut low_pairs);
+    Some(FpsEstimate {
+        fps,
+        low_1pct,
+        samples: count,
+        matched_gpu: best_gpu.map(|(_, g)| g),
+    })
+}
+
+fn encode_query_plus(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Deep link into PortWatch's `/fps/` estimator pre-filled with the user's rig.
+pub fn fps_url(
+    build_id: &str,
+    gpu: &str,
+    cpu: Option<&str>,
+    ram_gb: Option<u64>,
+    os: &str,
+) -> String {
+    let os_lower = os.to_ascii_lowercase();
+    let os_label = match os_lower.as_str() {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        _ => os.trim(),
+    };
+    let mut params = vec![format!("build={}", encode_query_plus(build_id))];
+    if !gpu.trim().is_empty() {
+        params.push(format!("gpu={}", encode_query_plus(gpu.trim())));
+    }
+    if let Some(cpu) = cpu.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!("cpu={}", encode_query_plus(cpu)));
+    }
+    if let Some(ram) = ram_gb {
+        params.push(format!("ram={ram}"));
+    }
+    if !os_label.is_empty() {
+        params.push(format!("os={}", encode_query_plus(os_label)));
+    }
+    format!("{BASE_URL}/fps/#{}", params.join("&"))
 }
 
 /// Return a fresh cached snapshot when possible, otherwise fetch all three
@@ -567,7 +853,8 @@ pub fn load(portwatch_dir: &Path, force: bool) -> Result<LoadResult, String> {
     if !force {
         if let Some(snapshot) = &cached {
             let schema_ok = snapshot.community.builds.is_empty()
-                || snapshot.community.builds.values().any(|b| b.lab.is_some());
+                || (snapshot.community.builds.values().any(|b| b.lab.is_some())
+                    && snapshot.samples.is_some());
             if util::now_epoch() - snapshot.fetched_at < TTL_SECS && schema_ok {
                 return Ok(LoadResult {
                     snapshot: snapshot.clone(),

@@ -3414,3 +3414,140 @@ fn unshared_cleanup_skips_shared_paths_and_deletes_only_build_owned_extras() {
     #[cfg(unix)]
     assert!(saves_dir.join("7952987A").join("saves").join("save.dat").is_file());
 }
+
+#[test]
+fn portwatch_recommendation_uses_buckets_and_samples_and_builds_fps_url() {
+    use crate::{portwatch, sysinfo};
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let mut snapshot = portwatch::Snapshot::default();
+    let mut suspect_stats = portwatch::BuildStats::default();
+    suspect_stats.name = "Suspect".to_string();
+    suspect_stats.lab = Some(portwatch::LabProgress {
+        score: 96.2,
+        reached: "playable".to_string(),
+        playable: true,
+        ..Default::default()
+    });
+    suspect_stats.buckets.insert(
+        "AMD+Linux".to_string(),
+        portwatch::BucketStats {
+            lab: Some(portwatch::LabProgress {
+                score: 97.4,
+                reached: "playable".to_string(),
+                playable: true,
+                ..Default::default()
+            }),
+            testers: 18,
+            crashes_per_hour: Some(0.05),
+            ..Default::default()
+        },
+    );
+    snapshot
+        .community
+        .builds
+        .insert("suspect".to_string(), suspect_stats);
+
+    let mut pengvin_stats = portwatch::BuildStats::default();
+    pengvin_stats.name = "PengVIn".to_string();
+    pengvin_stats.lab = Some(portwatch::LabProgress {
+        score: 96.0,
+        reached: "playable".to_string(),
+        playable: true,
+        ..Default::default()
+    });
+    pengvin_stats.buckets.insert(
+        "AMD+Linux".to_string(),
+        portwatch::BucketStats {
+            lab: Some(portwatch::LabProgress {
+                score: 95.1,
+                reached: "playable".to_string(),
+                playable: true,
+                ..Default::default()
+            }),
+            testers: 40,
+            crashes_per_hour: Some(0.11),
+            ..Default::default()
+        },
+    );
+    snapshot
+        .community
+        .builds
+        .insert("pengvin".to_string(), pengvin_stats);
+
+    snapshot.samples = Some(portwatch::LabSamples {
+        at: 1798529390555,
+        days: 14,
+        gpus: vec!["RX 9070 XT".to_string(), "RTX 5080".to_string()],
+        cpus: vec!["Ryzen 7 7700".to_string()],
+        builds: vec![
+            portwatch::SampleBuild {
+                id: "suspect".to_string(),
+                name: "Suspect".to_string(),
+                modes: portwatch::SampleModes {
+                    on: vec![
+                        vec![Some(0.0), Some(0.0), Some(32.0), Some(2.0), Some(5.0), Some(42.0), Some(31.0), Some(1.0)],
+                        vec![Some(0.0), Some(0.0), Some(32.0), Some(2.0), Some(5.0), Some(40.0), Some(29.0), Some(1.0)],
+                    ],
+                },
+            },
+            portwatch::SampleBuild {
+                id: "pengvin".to_string(),
+                name: "PengVIn".to_string(),
+                modes: portwatch::SampleModes {
+                    on: vec![vec![Some(0.0), Some(0.0), Some(32.0), Some(2.0), Some(5.0), Some(35.0), None, Some(1.0)]],
+                },
+            },
+        ],
+    });
+
+    let profile = sysinfo::SystemProfile {
+        os: "linux".to_string(),
+        gpu_vendor: sysinfo::GpuVendor::Amd,
+        gpu_name: "AMD Radeon RX 9070/9070 XT/9070 GRE".to_string(),
+        ram_gb: Some(32),
+        cpu_name: Some("AMD Ryzen 7 7700 8-Core Processor".to_string()),
+    };
+    let rec = sysinfo::recommend_build_with_portwatch(&profile, &registry.builds, Some(&snapshot))
+        .unwrap();
+    assert_eq!(rec.build_id, "suspect");
+    assert_eq!(rec.runner_up.as_deref(), Some("PengVIn"));
+    assert_eq!(rec.source_label, "PORTWATCH LAB");
+    assert!(rec.reason.contains("AMD, Linux"), "{}", rec.reason);
+    assert!(rec.reason.contains("FPS"), "{}", rec.reason);
+    assert!(rec.reason.contains("2 similar reports"), "{}", rec.reason);
+    let url = rec.fps_url.unwrap();
+    assert!(url.starts_with("https://portwatch-vi.xyz/fps/#build=suspect&gpu=RX+9070+XT"), "{url}");
+    assert!(url.contains("&ram=32&os=Linux"), "{url}");
+
+    // Offline fallback still works when no PortWatch snapshot is loaded.
+    let fallback =
+        sysinfo::recommend_build_with_portwatch(&profile, &registry.builds, None).unwrap();
+    assert_eq!(fallback.build_id, "pengvin");
+    assert_eq!(fallback.source_label, "RECOMMENDED FOR THIS PC");
+}
+
+#[test]
+#[ignore = "live check against portwatch-vi.xyz/api/lab/samples and community.json"]
+fn live_verify_portwatch_recommendation() {
+    use crate::{portwatch, sysinfo};
+    let temp = temp("live-pw-rec");
+    let loaded = portwatch::load(&temp.path.join("portwatch"), true).expect("portwatch load");
+    assert!(loaded.snapshot.samples.is_some(), "samples missing");
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let profile = sysinfo::detect();
+    let rec = sysinfo::recommend_build_with_portwatch(
+        &profile,
+        &registry.builds,
+        Some(&loaded.snapshot),
+    )
+    .expect("recommendation missing");
+    assert_eq!(rec.source_label, "PORTWATCH LAB");
+    eprintln!(
+        "[pw-rec] pc={} -> {} ({}) | {} | url={:?}",
+        profile.summary_line(),
+        rec.build_name,
+        rec.runner_up.as_deref().unwrap_or("-"),
+        rec.reason,
+        rec.fps_url
+    );
+}
