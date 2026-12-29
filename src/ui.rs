@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 pub const SPLASH_BYTES: &[u8] = include_bytes!("../splash.png");
 pub const APP_ICON_BYTES: &[u8] = include_bytes!("../icon.png");
-const ICON_VODKA: &[u8] = include_bytes!("../assets/icons/vodka.png");
+const ICON_TEQUILA: &[u8] = include_bytes!("../assets/icons/tequila.png");
 const ICON_VODKA_RDNA: &[u8] = include_bytes!("../assets/icons/vodka-rdna.png");
 const ICON_PENGVIN: &[u8] = include_bytes!("../assets/icons/pengvin.png");
 
@@ -336,7 +336,7 @@ fn load_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<Texture
 fn load_default_build_icons(ctx: &egui::Context) -> BTreeMap<String, TextureHandle> {
     let mut map = BTreeMap::new();
     for (id, bytes) in [
-        ("vodka", ICON_VODKA),
+        ("tequila", ICON_TEQUILA),
         ("vodka-rdna", ICON_VODKA_RDNA),
         ("pengvin", ICON_PENGVIN),
     ] {
@@ -2677,7 +2677,7 @@ fn draw_options(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState, build: 
                 [width, 26.0],
                 TextEdit::singleline(&mut vals.portwatch_id).hint_text(
                     if build.portwatch.trim().is_empty() {
-                        "e.g. vodka, cnf, larp-amd"
+                        "PortWatch build id"
                     } else {
                         "Override the registry PortWatch build id"
                     },

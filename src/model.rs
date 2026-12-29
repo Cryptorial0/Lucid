@@ -1341,9 +1341,16 @@ pub fn build_environment_for_os(
         }
     }
 
-    if (on_windows || direct_proton) && build.id == "darner" {
+    if (on_windows || direct_proton) && (build.id == "darner" || build.id == "suspect") {
+        let pfx = build.env_prefix();
+        let cache_key = format!("{pfx}_CACHE_DIR");
+        let app_dir = if build.id == "suspect" {
+            "suspect-native"
+        } else {
+            "darner"
+        };
         let has_cache_dir = env
-            .get("DARNER_CACHE_DIR")
+            .get(&cache_key)
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false);
         if !has_cache_dir {
@@ -1352,11 +1359,8 @@ pub fn build_environment_for_os(
             } else {
                 data_home()
             };
-            if let Some(cache_dir) = detect_darner_cache_dir(&runtime_root, &local_data) {
-                env.insert(
-                    "DARNER_CACHE_DIR".to_string(),
-                    cache_dir.to_string_lossy().into_owned(),
-                );
+            if let Some(cache_dir) = detect_native_cache_dir(&runtime_root, &local_data, app_dir) {
+                env.insert(cache_key, cache_dir.to_string_lossy().into_owned());
             }
         }
     }
@@ -1411,10 +1415,19 @@ pub fn detect_larp_sandwich_cache_dir(build_root: &Path) -> Option<PathBuf> {
     Some(build_root.join("cache"))
 }
 
+#[cfg(test)]
 pub fn detect_darner_cache_dir(build_root: &Path, local_data: &Path) -> Option<PathBuf> {
+    detect_native_cache_dir(build_root, local_data, "darner")
+}
+
+pub fn detect_native_cache_dir(
+    build_root: &Path,
+    local_data: &Path,
+    app_dir: &str,
+) -> Option<PathBuf> {
     if !local_data.as_os_str().is_empty()
-        && (local_data.join("darner").join("folders.txt").is_file()
-            || local_data.join("darner").join("cache-next").is_dir())
+        && (local_data.join(app_dir).join("folders.txt").is_file()
+            || local_data.join(app_dir).join("cache-next").is_dir())
     {
         return None;
     }

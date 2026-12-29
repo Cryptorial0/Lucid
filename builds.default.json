@@ -158,19 +158,19 @@
       },
       "version": {"file": "BUILD.txt|bin/BUILD.txt", "regex": "(v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.]+)?)"}
     },
-    "vodka": {
-      "id": "vodka",
-      "name": "VODKA",
+    "tequila": {
+      "id": "tequila",
+      "name": "Tequila",
       "order": 30,
-      "path": "~/Downloads/Compressed/Vodka",
+      "path": "~/Downloads/Compressed/Tequila",
       "linux_dir": "linux",
-      "exe_hint": "vodka.exe",
-      "win_launcher_exe": "vodka-launcher.exe",
-      "portwatch": "vodka",
+      "exe_hint": "tequila.exe",
+      "win_launcher_exe": "tequila-launcher.exe",
+      "portwatch": "recompdev-tequila",
       "platforms": ["linux", "windows"],
-      "runner_env": "VODKA_RUNNER",
+      "runner_env": "TEQUILA_RUNNER",
       "runners": ["proton", "wine"],
-      "prefix_default": "~/.local/share/vodka/proton",
+      "prefix_default": "~/.local/share/tequila/proton",
       "win_setup_command": "& '{build_dir}\\scripts\\get-runtimes.ps1' -Destination '{build_dir}' -Components D3D12,DLSS,Streamline,MFG,FSR,XeSS,SDL3",
       "env": {},
       "options": [
@@ -192,17 +192,17 @@
         {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
       ],
       "download": {
-        "repo": "skuza-oss/vodka",
-        "asset_glob": "vodka-linux-*.tar.gz",
-        "win_asset_glob": "vodka-win64.zip"
+        "repo": "recompdev/tequila",
+        "asset_glob": "tequila-win64.zip",
+        "linux_wrapper_url": "https://api.github.com/repos/recompdev/tequila/contents/linux"
       },
       "update": {
-        "repo": "skuza-oss/vodka",
-        "asset_glob": "vodka-win64.zip",
-        "preserve": ["d3dcompiler_47.dll"],
-        "clear_cache": ["~/.cache/vodka"]
+        "repo": "recompdev/tequila",
+        "asset_glob": "tequila-win64.zip",
+        "preserve": ["d3dcompiler_47.dll", "settings.ini", "bindings.ini"],
+        "clear_cache": ["~/.cache/tequila"]
       },
-      "version": {"file": "CHANGELOG.md", "regex": "## (\\d+\\.\\d+\\.\\d+)"}
+      "version": {"file": "CHANGELOG.md", "regex": "## v?(\\d+\\.\\d+\\.\\d+)"}
     },
     "vodka-rdna": {
       "id": "vodka-rdna",
@@ -336,6 +336,52 @@
         "clear_cache": []
       },
       "version": {"file": "BUILD.txt", "regex": "(v?\\d{4}\\.\\d{2}\\.\\d{2}\\.\\d{2}|v?\\d+\\.\\d+\\.\\d+)"}
+    },
+    "suspect": {
+      "id": "suspect",
+      "name": "Suspect",
+      "order": 47,
+      "path": "~/Downloads/Compressed/Suspect",
+      "linux_dir": "linux",
+      "exe_hint": "suspect-native.exe",
+      "linux_proton": true,
+      "data_mode": "isolated",
+      "portwatch": "suspect",
+      "platforms": ["linux", "windows"],
+      "env_prefix": "SUSPECT_NATIVE",
+      "prefix_default": "~/.local/share/suspect-native/pfx",
+      "win_setup_command": "& '{build_dir}\\suspect-native.exe' get-dlss; & '{build_dir}\\suspect-native.exe' get-fsr",
+      "env": {},
+      "options": [
+        {"key": "--console", "label": "Console", "type": "arg-combo", "values": ["", "series-x", "series-s"], "value_labels": {"": "auto"}, "default": ""},
+        {"key": "-skipToIIS", "label": "Skip intro", "type": "arg-flag", "default": true},
+        {"key": "SUSPECT_NATIVE_FRAME_RATE", "label": "FPS", "type": "env-combo", "values": ["", "60", "40", "30", "120", "144", "240", "unlimited"], "default": ""},
+        {"key": "SUSPECT_NATIVE_RESOLUTION", "label": "Resolution", "type": "env-combo", "values": ["", "3840x2160", "5120x1440", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"], "default": ""},
+        {"key": "SUSPECT_NATIVE_DISPLAY_MODE", "label": "Display mode", "type": "env-combo", "values": ["", "borderless", "windowed"], "default": ""},
+        {"key": "SUSPECT_NATIVE_UPSCALER", "label": "Upscaler", "type": "env-combo", "values": ["", "off", "dlss", "fsr", "dittosr"], "default": ""},
+        {"key": "SUSPECT_NATIVE_UPSCALER_SCALE", "label": "Upscaler mode", "type": "env-combo", "values": ["", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance"], "default": ""},
+        {"key": "SUSPECT_NATIVE_RR", "label": "DLSS Ray Reconstruction", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "SUSPECT_NATIVE_SHARPENING", "label": "Upscaler sharpening", "type": "env-combo", "values": ["", "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"], "default": ""},
+        {"key": "SUSPECT_NATIVE_FRAME_GENERATION", "label": "Frame generation", "type": "env-combo", "values": ["", "off", "2x", "3x", "4x"], "default": ""},
+        {"key": "SUSPECT_NATIVE_FRAME_GENERATOR", "label": "Frame generator", "type": "env-combo", "values": ["", "dlss", "fsr", "mvfg", "ditto"], "default": ""},
+        {"key": "SUSPECT_NATIVE_MENU_RT", "label": "Ray tracing", "type": "env-combo", "values": ["", "hardware", "off"], "default": ""},
+        {"key": "SUSPECT_NATIVE_HDR", "label": "HDR10", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "SUSPECT_NATIVE_CONTROLS", "label": "Input mode", "type": "env-combo", "values": ["", "auto", "mnk", "pad", "dualsense"], "default": ""},
+        {"key": "SUSPECT_NATIVE_FIRST_PERSON", "label": "First-person camera", "type": "env-check", "on": "1", "off": "", "default": false},
+        {"key": "SUSPECT_NATIVE_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""},
+        {"key": "SUSPECT_NATIVE_CACHE_DIR", "label": "Shader cache folder", "type": "env-dir", "default": ""}
+      ],
+      "download": {
+        "repo": "DKSus17/Suspect",
+        "asset_glob": "Suspect-Native-*.exe"
+      },
+      "update": {
+        "repo": "DKSus17/Suspect",
+        "asset_glob": "Suspect-Native-*.exe",
+        "preserve": ["options.ini", "controls.ini", "settings.ini", "menu_style.ini", "bindings.ini"],
+        "clear_cache": []
+      },
+      "version": {"file": "BUILD.txt", "regex": "(v?\\d+\\.\\d+\\.\\d+)"}
     },
     "pengvin": {
       "id": "pengvin",

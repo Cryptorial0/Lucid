@@ -338,26 +338,26 @@ pub fn recommend_build(
     let (preferred_order, base_reason, runner_up_order): (&[&str], String, &[&str]) =
         match (profile.os.as_str(), profile.gpu_vendor) {
             ("linux", GpuVendor::Amd) => (
-                &["pengvin", "vodka-rdna", "larp-amd", "vodka"],
+                &["pengvin", "vodka-rdna", "larp-amd", "tequila"],
                 "Native Linux runtime with patched RADV and FSR4/FSR3 tuning for AMD GPUs."
                     .to_string(),
                 &["vodka-rdna", "larp-amd"],
             ),
             ("linux", GpuVendor::Nvidia) => (
-                &["vodka", "darner", "pengvin"],
+                &["tequila", "suspect", "darner", "pengvin"],
                 "Strong all-around Linux NVIDIA support with DLSS, Streamline, Frame Gen, and Ray Reconstruction."
                     .to_string(),
-                &["darner", "pengvin"],
+                &["suspect", "darner", "pengvin"],
             ),
             ("linux", _) => (
-                &["vodka", "pengvin", "kovak"],
+                &["tequila", "suspect", "pengvin", "kovak"],
                 "Broadest Linux upscaler support including XeSS, FSR, and DLSS.".to_string(),
-                &["pengvin", "kovak"],
+                &["suspect", "pengvin", "kovak"],
             ),
             ("windows", GpuVendor::Amd) => (
-                &["vodka-rdna", "larp-amd", "vodka"],
+                &["vodka-rdna", "larp-amd", "tequila"],
                 "Tuned for AMD RDNA with FSR and XeSS runtimes plus the rain fix.".to_string(),
-                &["larp-amd", "vodka"],
+                &["larp-amd", "tequila"],
             ),
             ("windows", GpuVendor::Nvidia) => {
                 let mut reason =
@@ -368,17 +368,17 @@ pub fn recommend_build(
                         " On RTX 40/50 with ReBAR and game build 1.0.2.1, LarpSandwich Native is also worth trying.",
                     );
                 }
-                (&["vodka", "darner", "larp-more-better"], reason, &["darner", "larp-sandwich-native", "larp-more-better"])
+                (&["tequila", "suspect", "darner", "larp-more-better"], reason, &["suspect", "darner", "larp-sandwich-native", "larp-more-better"])
             }
             ("windows", _) => (
-                &["vodka", "larp-more-better", "kovak"],
+                &["tequila", "larp-more-better", "kovak"],
                 "Includes Intel XeSS, FSR, and DLSS runtime support.".to_string(),
                 &["larp-more-better", "kovak"],
             ),
             _ => (
-                &["vodka", "pengvin"],
+                &["tequila", "pengvin"],
                 "Best general compatibility across supported hardware.".to_string(),
-                &["darner", "kovak"],
+                &["suspect", "darner", "kovak"],
             ),
         };
 
@@ -464,8 +464,8 @@ mod tests {
             cpu_name: None,
         };
         let rec = recommend_build(&linux_nv, &registry.builds).unwrap();
-        assert_eq!(rec.build_id, "vodka");
-        assert_eq!(rec.runner_up.as_deref(), Some("Darner"));
+        assert_eq!(rec.build_id, "tequila");
+        assert_eq!(rec.runner_up.as_deref(), Some("Suspect"));
         assert!(rec.reason.contains("12 GB RAM"));
 
         let win_amd = SystemProfile {
@@ -487,7 +487,7 @@ mod tests {
             cpu_name: None,
         };
         let rec = recommend_build(&win_rtx50, &registry.builds).unwrap();
-        assert_eq!(rec.build_id, "vodka");
+        assert_eq!(rec.build_id, "tequila");
         assert!(rec.reason.contains("LarpSandwich Native"));
     }
 }

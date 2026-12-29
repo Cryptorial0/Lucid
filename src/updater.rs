@@ -618,9 +618,22 @@ fn clear_directory(path: &Path) {
 }
 
 /// Download and install one release asset. Returns nothing on success.
+#[cfg(test)]
 pub fn apply(
     target: &Path,
     asset_url: &str,
+    preserve: &[String],
+    clear_cache: &[PathBuf],
+) -> Result<(), String> {
+    apply_with_exe_name(target, asset_url, "", preserve, clear_cache)
+}
+
+/// Like [`apply`], optionally renaming a bare `.exe` asset to `exe_name`
+/// (useful when releases embed the version in the executable filename).
+pub fn apply_with_exe_name(
+    target: &Path,
+    asset_url: &str,
+    exe_name: &str,
     preserve: &[String],
     clear_cache: &[PathBuf],
 ) -> Result<(), String> {
@@ -629,11 +642,12 @@ pub fn apply(
     fs::create_dir_all(&extract_dir).map_err(|err| format!("{}: {err}", extract_dir.display()))?;
 
     let root = if is_bare_exe_asset(asset_url) {
-        let exe_name = bare_exe_filename(asset_url)?;
-        let downloaded = temp.path.join(&exe_name);
+        let fetched_name = bare_exe_filename(asset_url)?;
+        let final_name = resolve_bare_exe_target_name(&fetched_name, exe_name);
+        let downloaded = temp.path.join(&fetched_name);
         download_file(asset_url, &downloaded, "update the build", "900")?;
-        verify_pe_executable(&downloaded, &exe_name)?;
-        let dest_exe = extract_dir.join(&exe_name);
+        verify_pe_executable(&downloaded, &fetched_name)?;
+        let dest_exe = extract_dir.join(&final_name);
         fs::copy(&downloaded, &dest_exe).map_err(|err| format!("{}: {err}", dest_exe.display()))?;
         extract_dir.clone()
     } else {
@@ -837,18 +851,54 @@ fn extract_release_archive(
     }
 }
 
+fn resolve_bare_exe_target_name(asset_name: &str, exe_hint: &str) -> String {
+    let hint = exe_hint.trim();
+    if !hint.is_empty()
+        && !hint.contains('/')
+        && !hint.contains('\\')
+        && hint != "."
+        && hint != ".."
+        && hint.to_ascii_lowercase().ends_with(".exe")
+    {
+        hint.to_string()
+    } else {
+        asset_name.to_string()
+    }
+}
+
 /// Download and extract a fresh build from a `DownloadSpec`.
 /// Supports optional `base_repo` + `base_asset_glob` extracted first before
 /// overlaying the build archive, plus `linux_wrapper_url` fallback on Linux.
+#[allow(dead_code)]
 pub fn download_build_spec(
     spec: &crate::model::DownloadSpec,
     dest: &Path,
 ) -> Result<String, String> {
-    download_build_spec_for_os(spec, dest, cfg!(windows))
+    download_build_spec_with_exe_for_os(spec, "", dest, cfg!(windows))
 }
 
+/// Like [`download_build_spec`], optionally renaming a bare `.exe` asset to
+/// `exe_name` when `exe_name` is a plain `.exe` filename.
+pub fn download_build_spec_with_exe(
+    spec: &crate::model::DownloadSpec,
+    exe_name: &str,
+    dest: &Path,
+) -> Result<String, String> {
+    download_build_spec_with_exe_for_os(spec, exe_name, dest, cfg!(windows))
+}
+
+#[cfg(test)]
 pub fn download_build_spec_for_os(
     spec: &crate::model::DownloadSpec,
+    dest: &Path,
+    on_windows: bool,
+) -> Result<String, String> {
+    download_build_spec_with_exe_for_os(spec, "", dest, on_windows)
+}
+
+pub fn download_build_spec_with_exe_for_os(
+    spec: &crate::model::DownloadSpec,
+    exe_name: &str,
     dest: &Path,
     on_windows: bool,
 ) -> Result<String, String> {
@@ -860,6 +910,7 @@ pub fn download_build_spec_for_os(
         spec.base_repo.trim(),
         spec.base_asset_glob.trim(),
         spec.linux_wrapper_url.trim(),
+        exe_name,
         dest,
         on_windows,
     )
@@ -882,17 +933,20 @@ pub fn download_build(
         "",
         "",
         linux_wrapper_url,
+        "",
         dest,
         cfg!(windows),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_build_with_base_for_os(
     repo: &str,
     asset_glob: &str,
     base_repo: &str,
     base_asset_glob: &str,
     linux_wrapper_url: &str,
+    exe_name: &str,
     dest: &Path,
     on_windows: bool,
 ) -> Result<String, String> {
@@ -946,7 +1000,8 @@ fn download_build_with_base_for_os(
         verify_pe_executable(&archive, &asset.name)?;
         fs::create_dir_all(&extract_dir)
             .map_err(|err| format!("{}: {err}", extract_dir.display()))?;
-        let dest_exe = extract_dir.join(&asset.name);
+        let final_name = resolve_bare_exe_target_name(&asset.name, exe_name);
+        let dest_exe = extract_dir.join(&final_name);
         fs::copy(&archive, &dest_exe).map_err(|err| format!("{}: {err}", dest_exe.display()))?;
         (extract_dir, false)
     } else {

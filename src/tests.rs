@@ -134,11 +134,12 @@ fn registry_merges_overlay_and_adds_builds() {
             "larp-amd",
             "larp-more-better",
             "larp-sandwich-native",
-            "vodka",
+            "tequila",
             "vodka-rdna",
             "extra",
             "kovak",
             "darner",
+            "suspect",
             "pengvin"
         ]
     );
@@ -167,7 +168,7 @@ fn registry_merges_overlay_and_adds_builds() {
 fn default_registry_is_valid() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
-    assert_eq!(registry.builds.len(), 9);
+    assert_eq!(registry.builds.len(), 10);
     for build in &registry.builds {
         assert!(!build.path.is_empty());
         assert!(!build.linux_dir.is_empty());
@@ -429,15 +430,15 @@ fn display_mode_check_uses_on_value() {
 }
 
 #[test]
-fn vodka_options_match_launcher_schema() {
+fn tequila_options_match_launcher_schema() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
-    let vodka = registry
+    let tequila = registry
         .builds
         .iter()
-        .find(|build| build.id == "vodka")
+        .find(|build| build.id == "tequila")
         .unwrap();
     let option = |key: &str| {
-        vodka
+        tequila
             .options
             .iter()
             .find(|option| option.key == key)
@@ -844,11 +845,23 @@ fn gitea_release_payload_selects_matching_asset() {
 fn default_registry_has_live_release_sources() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     let find = |id: &str| registry.builds.iter().find(|build| build.id == id).unwrap();
-    let vodka = find("vodka");
-    assert!(vodka.download_available());
-    assert_eq!(vodka.download.repo, "skuza-oss/vodka");
-    assert_eq!(vodka.download.asset_glob, "vodka-linux-*.tar.gz");
-    assert_eq!(vodka.update.repo, "skuza-oss/vodka");
+    let tequila = find("tequila");
+    assert!(tequila.download_available());
+    assert_eq!(tequila.download.repo, "recompdev/tequila");
+    assert_eq!(tequila.download.asset_glob, "tequila-win64.zip");
+    assert_eq!(
+        tequila.download.linux_wrapper_url,
+        "https://api.github.com/repos/recompdev/tequila/contents/linux"
+    );
+    assert_eq!(tequila.update.repo, "recompdev/tequila");
+    assert_eq!(tequila.update.asset_glob, "tequila-win64.zip");
+    assert_eq!(tequila.exe_hint, "tequila.exe");
+    assert_eq!(tequila.win_launcher_exe, "tequila-launcher.exe");
+    assert_eq!(tequila.portwatch, "recompdev-tequila");
+    assert_eq!(tequila.runner_env.as_deref(), Some("TEQUILA_RUNNER"));
+    assert!(tequila.supported_on_os("linux"));
+    assert!(tequila.supported_on_os("windows"));
+    assert!(registry.builds.iter().all(|b| b.id != "vodka"));
     let larp = find("larp");
     assert!(larp.download_available());
     assert_eq!(larp.download.repo, "https://git.larpcity.xyz/larpcity/larp");
@@ -908,6 +921,19 @@ fn default_registry_has_live_release_sources() {
     assert_eq!(darner.portwatch, "darner");
     assert!(darner.supported_on_os("windows"));
     assert!(darner.supported_on_os("linux"));
+    let suspect = find("suspect");
+    assert!(suspect.download_available());
+    assert_eq!(suspect.download.repo, "DKSus17/Suspect");
+    assert_eq!(suspect.download.asset_glob, "Suspect-Native-*.exe");
+    assert_eq!(suspect.update.repo, "DKSus17/Suspect");
+    assert_eq!(suspect.update.asset_glob, "Suspect-Native-*.exe");
+    assert_eq!(suspect.exe_hint, "suspect-native.exe");
+    assert_eq!(suspect.env_prefix(), "SUSPECT_NATIVE");
+    assert_eq!(suspect.data_mode, "isolated");
+    assert!(suspect.linux_proton);
+    assert_eq!(suspect.portwatch, "suspect");
+    assert!(suspect.supported_on_os("windows"));
+    assert!(suspect.supported_on_os("linux"));
     let pengvin = find("pengvin");
     assert!(pengvin.update.repo.is_empty());
     assert!(!pengvin.update.command.is_empty());
@@ -944,10 +970,11 @@ fn platform_support_filters_linux_and_windows_builds() {
         [
             "larp",
             "larp-amd",
-            "vodka",
+            "tequila",
             "vodka-rdna",
             "kovak",
             "darner",
+            "suspect",
             "pengvin"
         ]
     );
@@ -964,10 +991,11 @@ fn platform_support_filters_linux_and_windows_builds() {
             "larp-amd",
             "larp-more-better",
             "larp-sandwich-native",
-            "vodka",
+            "tequila",
             "vodka-rdna",
             "kovak",
-            "darner"
+            "darner",
+            "suspect"
         ]
     );
 
@@ -1280,7 +1308,7 @@ fn live_auto_install_all_five_builds() {
     let dummy_game = temp.path.join("dummy-game");
     fs::create_dir_all(&dummy_game).unwrap();
 
-    for id in ["larp", "larp-amd", "vodka", "vodka-rdna", "kovak"] {
+    for id in ["larp", "larp-amd", "tequila", "vodka-rdna", "kovak"] {
         let build = registry
             .builds
             .iter()
@@ -1471,7 +1499,7 @@ fn core_loads_registry_and_shared_saves() {
         vec![legacy],
         false,
     );
-    assert_eq!(core.builds.len(), 9);
+    assert_eq!(core.builds.len(), 10);
     assert_eq!(core.settings.current_build, "larp");
     assert!(core
         .saves_dir()
@@ -1854,10 +1882,10 @@ fn play_path_dry_run_does_not_crash() {
     let Some(build) = core
         .builds
         .iter()
-        .find(|build| build.id == "vodka")
+        .find(|build| build.id == "tequila")
         .cloned()
     else {
-        eprintln!("vodka build missing; skipping");
+        eprintln!("tequila build missing; skipping");
         return;
     };
     let run_sh = model::build_linux_dir(&build, &core.values(&build.id)).join("run.sh");
@@ -2114,7 +2142,7 @@ fn gui_launcher_commands_and_default_skip_launcher() {
     for (id, expected_exe) in [
         ("larp-more-better", "larp-launcher.exe"),
         ("larp-sandwich-native", "LarpSandwich.exe"),
-        ("vodka", "vodka-launcher.exe"),
+        ("tequila", "tequila-launcher.exe"),
         ("vodka-rdna", "vodka-launcher.exe"),
         ("kovak", "kovak-launcher.exe"),
     ] {
@@ -2131,7 +2159,7 @@ fn gui_launcher_commands_and_default_skip_launcher() {
         assert_eq!(build.gui_launcher_command_for_os(&default_vals, false), None);
     }
 
-    for id in ["larp", "larp-amd", "darner"] {
+    for id in ["larp", "larp-amd", "darner", "suspect"] {
         let build = find(id);
         assert!(!build.has_gui_launcher_for_os(false));
         assert!(!build.has_gui_launcher_for_os(true));
@@ -2192,6 +2220,21 @@ fn suggest_launcher_issue_url_and_detect_template() {
     fs::create_dir_all(&darner).unwrap();
     fs::write(darner.join("darner.exe"), b"MZ").unwrap();
     assert_eq!(crate::detect_template(&darner), "darner");
+
+    let suspect = temp.path.join("Suspect");
+    fs::create_dir_all(&suspect).unwrap();
+    fs::write(suspect.join("suspect-native.exe"), b"MZ").unwrap();
+    assert_eq!(crate::detect_template(&suspect), "suspect");
+
+    let tequila = temp.path.join("Tequila");
+    fs::create_dir_all(&tequila).unwrap();
+    fs::write(tequila.join("tequila.exe"), b"MZ").unwrap();
+    assert_eq!(crate::detect_template(&tequila), "tequila");
+
+    let legacy_vodka = temp.path.join("Vodka");
+    fs::create_dir_all(&legacy_vodka).unwrap();
+    fs::write(legacy_vodka.join("vodka.exe"), b"MZ").unwrap();
+    assert_eq!(crate::detect_template(&legacy_vodka), "tequila");
 
     let lsn = temp.path.join("LarpSandwichNative");
     fs::create_dir_all(lsn.join("bin")).unwrap();
@@ -3119,4 +3162,149 @@ fn auto_update_defaults_on_and_recommendation_card_renders() {
     };
     let _ = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
     assert!(state.system_profile.is_some());
+}
+
+#[test]
+fn suspect_and_tequila_settings_saves_and_env_contract() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let suspect = registry.builds.iter().find(|b| b.id == "suspect").unwrap();
+    let tequila = registry.builds.iter().find(|b| b.id == "tequila").unwrap();
+    assert!(suspect.uses_direct_proton(false));
+    assert!(!suspect.uses_direct_proton(true));
+    assert!(!tequila.uses_direct_proton(false));
+
+    let temp = temp("suspect-tequila-contract");
+    let suspect_dir = temp.path.join("Suspect");
+    let suspect_cache = suspect_dir.join("cache-next");
+    fs::create_dir_all(&suspect_cache).unwrap();
+    fs::write(suspect_dir.join("suspect-native.exe"), b"MZ").unwrap();
+    fs::write(suspect_cache.join("entry.bin"), b"ok").unwrap();
+
+    let mut svals = model::BuildValues::default();
+    svals.path = suspect_dir.to_string_lossy().into_owned();
+    svals.prefix = temp.path.join("suspect-pfx").to_string_lossy().into_owned();
+    let shared_saves = temp.path.join("data").join("saves");
+    let game_dir = temp.path.join("GTAVI");
+    let log_path = temp.path.join("logs").join("suspect.log");
+
+    let senv = model::build_environment_for_os(
+        suspect,
+        &svals,
+        &game_dir.to_string_lossy(),
+        &svals.prefix,
+        "",
+        &shared_saves,
+        &log_path,
+        false,
+    );
+    let expected_data = temp.path.join("data").join("build-data").join("suspect");
+    assert_eq!(
+        senv.get("SUSPECT_NATIVE_DATA_DIR").map(String::as_str),
+        Some(model::to_wine_path(&expected_data).as_str())
+    );
+    assert_eq!(
+        senv.get("SUSPECT_NATIVE_CACHE_DIR").map(String::as_str),
+        Some(model::to_wine_path(&suspect_cache).as_str())
+    );
+    assert_eq!(
+        senv.get("__GL_SHADER_DISK_CACHE_SIZE").map(String::as_str),
+        Some("4294967295")
+    );
+    let scmd = model::build_command_for_os(
+        suspect,
+        &svals,
+        &game_dir.to_string_lossy(),
+        "",
+        &shared_saves.to_string_lossy(),
+        false,
+        false,
+    );
+    assert!(scmd.iter().any(|a| a == &suspect_dir.join("suspect-native.exe").to_string_lossy().into_owned()));
+    assert!(scmd.iter().any(|a| a == "--execute"));
+
+    let tdir = temp.path.join("Tequila");
+    fs::create_dir_all(tdir.join("linux")).unwrap();
+    fs::write(tdir.join("linux").join("run.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(tdir.join("tequila.exe"), b"MZ").unwrap();
+    fs::write(tdir.join("CHANGELOG.md"), "## v0.8.2 (2026-12-29) — Notes\n").unwrap();
+    let mut tvals = model::BuildValues::default();
+    tvals.path = tdir.to_string_lossy().into_owned();
+    assert_eq!(model::build_version(tequila, &tvals), "0.8.2");
+    let tenv = model::build_environment_for_os(
+        tequila,
+        &tvals,
+        &game_dir.to_string_lossy(),
+        "",
+        "",
+        &shared_saves,
+        &temp.path.join("logs").join("tequila.log"),
+        false,
+    );
+    assert_eq!(tenv.get("TEQUILA_RUNNER").map(String::as_str), Some("proton"));
+    assert_eq!(
+        tenv.get("LARP_LINUX_DATA").map(String::as_str),
+        Some(shared_saves.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
+#[ignore = "live download and install verification for Suspect and Tequila from GitHub releases"]
+fn live_verify_suspect_and_tequila() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let suspect = registry.builds.iter().find(|b| b.id == "suspect").unwrap();
+    let tequila = registry.builds.iter().find(|b| b.id == "tequila").unwrap();
+    let temp = temp("live-suspect-tequila");
+
+    let suspect_dest = temp.path.join("Suspect");
+    let suspect_tag = updater::download_build_spec_with_exe_for_os(
+        &suspect.download,
+        &suspect.exe_hint,
+        &suspect_dest,
+        false,
+    )
+    .expect("suspect download failed");
+    let suspect_exe = suspect_dest.join("suspect-native.exe");
+    assert!(suspect_exe.is_file(), "suspect-native.exe missing after rename");
+    updater::verify_pe_executable(&suspect_exe, "suspect-native.exe").unwrap();
+    assert_eq!(crate::detect_template(&suspect_dest), "suspect");
+    let suspect_size = fs::metadata(&suspect_exe).unwrap().len();
+    eprintln!("[suspect] OK tag={suspect_tag} size={suspect_size} bytes");
+
+    let tequila_dest = temp.path.join("Tequila");
+    let tequila_tag = updater::download_build_spec_with_exe_for_os(
+        &tequila.download,
+        &tequila.exe_hint,
+        &tequila_dest,
+        false,
+    )
+    .expect("tequila download failed");
+    assert!(tequila_dest.join("tequila.exe").is_file(), "tequila.exe missing");
+    assert!(
+        tequila_dest.join("tequila-launcher.exe").is_file(),
+        "tequila-launcher.exe missing"
+    );
+    assert!(
+        tequila_dest.join("linux").join("run.sh").is_file(),
+        "linux/run.sh missing"
+    );
+    assert!(
+        tequila_dest.join("linux").join("common.sh").is_file(),
+        "linux/common.sh missing"
+    );
+    assert!(
+        tequila_dest.join("linux").join("setup.sh").is_file(),
+        "linux/setup.sh missing"
+    );
+    assert!(
+        tequila_dest.join("CHANGELOG.md").is_file(),
+        "CHANGELOG.md missing"
+    );
+    let tvals = model::BuildValues {
+        path: tequila_dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let ver = model::build_version(tequila, &tvals);
+    assert!(!ver.is_empty(), "tequila version failed to parse from CHANGELOG.md");
+    assert_eq!(crate::detect_template(&tequila_dest), "tequila");
+    eprintln!("[tequila] OK tag={tequila_tag} parsed_version={ver}");
 }

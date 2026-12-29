@@ -118,7 +118,9 @@ impl Core {
         let legacy = vec![
             model::data_home().join("larp").join("data"),
             model::data_home().join("vodka").join("data"),
+            model::data_home().join("tequila").join("data"),
             model::data_home().join("darner").join("data"),
+            model::data_home().join("suspect-native").join("data"),
         ];
         Self::open(config_dir, data_dir, legacy, true)
     }
@@ -258,6 +260,8 @@ impl Core {
         let target = model::effective_build_data_dir(build, &values, &shared, cfg!(windows));
         let legacy = if cfg!(windows) && build.id == "darner" {
             Some(model::data_home().join("darner").join("data"))
+        } else if cfg!(windows) && build.id == "suspect" {
+            Some(model::data_home().join("suspect-native").join("data"))
         } else {
             None
         };
@@ -1912,8 +1916,9 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let build_id = build.id.clone();
+        let exe_hint = build.exe_hint.clone();
         std::thread::spawn(move || {
-            let result = updater::download_build_spec(&download_spec, &target);
+            let result = updater::download_build_spec_with_exe(&download_spec, &exe_hint, &target);
             let _ = tx.send(Event::BuildDownloaded { build_id, result });
             ctx.request_repaint();
         });
@@ -2296,9 +2301,16 @@ impl App {
             info.asset_name,
             util::human_size(info.asset_size)
         ));
+        let exe_hint = build.exe_hint.clone();
         std::thread::spawn(move || {
-            let result =
-                updater::apply(&target, &info.asset_url, &preserve, &clear_cache).map(|_| tag);
+            let result = updater::apply_with_exe_name(
+                &target,
+                &info.asset_url,
+                &exe_hint,
+                &preserve,
+                &clear_cache,
+            )
+            .map(|_| tag);
             let _ = tx.send(Event::UpdateApplied { build_id, result });
             ctx.request_repaint();
         });
@@ -2804,9 +2816,11 @@ fn detect_exe_hint(path: &Path) -> Option<String> {
         "bin/hustler.exe",
         "bin/larp.exe",
         "larp.exe",
+        "tequila.exe",
         "vodka.exe",
         "kovak.exe",
         "darner.exe",
+        "suspect-native.exe",
     ] {
         if path.join(preferred).is_file() {
             return Some(preferred.to_string());
@@ -2859,6 +2873,9 @@ fn detect_template(path: &Path) -> String {
     if names.iter().any(|name| name.contains("darner")) {
         return "darner".to_string();
     }
+    if names.iter().any(|name| name.contains("suspect")) {
+        return "suspect".to_string();
+    }
     if names.iter().any(|name| name.contains("hustler"))
         || (names.iter().any(|name| name.contains("larpsandwich"))
             && (path.join("bin").join("hustler_game.dll").is_file()
@@ -2870,11 +2887,14 @@ fn detect_template(path: &Path) -> String {
     if names.iter().any(|name| name.contains("kovak")) {
         return "kovak".to_string();
     }
+    if names.iter().any(|name| name.contains("tequila")) {
+        return "tequila".to_string();
+    }
     if names.iter().any(|name| name.contains("vodka")) {
         if path_lower.contains("rdna") {
             return "vodka-rdna".to_string();
         }
-        return "vodka".to_string();
+        return "tequila".to_string();
     }
     if names.iter().any(|name| name.contains("larp")) {
         if path_lower.contains("more-better") || path_lower.contains("larpmorebetter") {
