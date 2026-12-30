@@ -3511,7 +3511,7 @@ fn portwatch_recommendation_uses_buckets_and_samples_and_builds_fps_url() {
         .unwrap();
     assert_eq!(rec.build_id, "suspect");
     assert_eq!(rec.runner_up.as_deref(), Some("PengVIn"));
-    assert_eq!(rec.source_label, "PORTWATCH LAB");
+    assert_eq!(rec.source_label, "PortWatch Lab");
     assert!(rec.reason.contains("AMD, Linux"), "{}", rec.reason);
     assert!(rec.reason.contains("FPS"), "{}", rec.reason);
     assert!(rec.reason.contains("2 similar reports"), "{}", rec.reason);
@@ -3523,7 +3523,7 @@ fn portwatch_recommendation_uses_buckets_and_samples_and_builds_fps_url() {
     let fallback =
         sysinfo::recommend_build_with_portwatch(&profile, &registry.builds, None).unwrap();
     assert_eq!(fallback.build_id, "pengvin");
-    assert_eq!(fallback.source_label, "RECOMMENDED FOR THIS PC");
+    assert_eq!(fallback.source_label, "Recommended");
 }
 
 #[test]
@@ -3541,7 +3541,7 @@ fn live_verify_portwatch_recommendation() {
         Some(&loaded.snapshot),
     )
     .expect("recommendation missing");
-    assert_eq!(rec.source_label, "PORTWATCH LAB");
+    assert_eq!(rec.source_label, "PortWatch Lab");
     eprintln!(
         "[pw-rec] pc={} -> {} ({}) | {} | url={:?}",
         profile.summary_line(),
@@ -3550,4 +3550,184 @@ fn live_verify_portwatch_recommendation() {
         rec.reason,
         rec.fps_url
     );
+}
+
+#[test]
+fn ui_palette_meets_wcag_aa_contrast() {
+    fn channel(v: u8) -> f64 {
+        let s = v as f64 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn luminance(c: eframe::egui::Color32) -> f64 {
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+    fn contrast(a: eframe::egui::Color32, b: eframe::egui::Color32) -> f64 {
+        let (hi, lo) = (luminance(a).max(luminance(b)), luminance(a).min(luminance(b)));
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    // Normal text pairs must meet WCAG 2 AA >= 4.5:1 against their immediate surface.
+    for (name, fg, bg) in [
+        ("TEXT on BG", ui::TEXT, ui::BG),
+        ("TEXT on SURFACE", ui::TEXT, ui::SURFACE),
+        ("TEXT on RAISED", ui::TEXT, ui::RAISED),
+        ("TEXT on SURFACE_HOVER", ui::TEXT, ui::SURFACE_HOVER),
+        ("MUTED on BG", ui::MUTED, ui::BG),
+        ("MUTED on SURFACE", ui::MUTED, ui::SURFACE),
+        ("MUTED on RAISED", ui::MUTED, ui::RAISED),
+        ("MUTED on SURFACE_HOVER", ui::MUTED, ui::SURFACE_HOVER),
+        ("ACCENT_INK on ACCENT", ui::ACCENT_INK, ui::ACCENT),
+        ("DANGER_INK on DANGER", ui::DANGER_INK, ui::DANGER),
+        (
+            "TERMINAL_TEXT on TERMINAL_BG",
+            ui::TERMINAL_TEXT,
+            ui::TERMINAL_BG,
+        ),
+    ] {
+        let ratio = contrast(fg, bg);
+        assert!(ratio >= 4.5, "{name} contrast {ratio:.2}:1 is below 4.5:1");
+    }
+
+    // Semantic and accent indicators on dark surfaces must stay well above 3:1 (and >= 4.5:1 here).
+    for (name, fg, bg) in [
+        ("ACCENT on SURFACE", ui::ACCENT, ui::SURFACE),
+        ("ACCENT on RAISED", ui::ACCENT, ui::RAISED),
+        ("ACCENT on SURFACE_HOVER", ui::ACCENT, ui::SURFACE_HOVER),
+        ("DANGER on SURFACE", ui::DANGER, ui::SURFACE),
+        ("DANGER on RAISED", ui::DANGER, ui::RAISED),
+        ("SUCCESS on SURFACE", ui::SUCCESS, ui::SURFACE),
+        ("AMBER on SURFACE", ui::AMBER, ui::SURFACE),
+        ("BLUE on SURFACE", ui::BLUE, ui::SURFACE),
+    ] {
+        let ratio = contrast(fg, bg);
+        assert!(ratio >= 4.5, "{name} contrast {ratio:.2}:1 is below 4.5:1");
+    }
+
+    // Check tinted badge text contrast against blended tint on SURFACE.
+    let blend = |fg: eframe::egui::Color32, bg: eframe::egui::Color32, alpha: f64| {
+        let mix = |a: u8, b: u8| ((a as f64 * alpha) + (b as f64 * (1.0 - alpha))).round() as u8;
+        eframe::egui::Color32::from_rgb(mix(fg.r(), bg.r()), mix(fg.g(), bg.g()), mix(fg.b(), bg.b()))
+    };
+    for (name, color) in [
+        ("accent badge", ui::ACCENT),
+        ("success badge", ui::SUCCESS),
+        ("amber badge", ui::AMBER),
+        ("blue badge", ui::BLUE),
+        ("danger badge", ui::DANGER),
+        ("amd badge", ui::AMD_RED),
+        ("nvidia badge", ui::NVIDIA_GREEN),
+        ("intel badge", ui::INTEL_CYAN),
+    ] {
+        let pill_bg = blend(color, ui::SURFACE, 0.14);
+        let ratio = contrast(color, pill_bg);
+        assert!(ratio >= 4.5, "{name} contrast {ratio:.2}:1 is below 4.5:1");
+    }
+
+    assert!(contrast(ui::ACCENT, ui::BG) >= 3.0);
+    assert!(contrast(ui::DANGER, ui::BG) >= 3.0);
+}
+
+#[test]
+fn ui_two_column_views_never_overflow_or_crush_columns() {
+    let temp = temp("ui-two-col-geometry");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    core.settings.current_build = "tequila".to_string();
+    let snapshot = crate::portwatch::parse_snapshot(
+        r#"{"updated": "2026-12-17T10:25:36Z", "testers": 1477, "mods": [
+            {"id": "m1", "name": "Vice Patch", "repo": "HexAbyss/vice-patch", "category": "fixes",
+             "gh": {"description": "First mod description text that wraps cleanly inside its column.", "stars": 12, "licence": "MIT"},
+             "works": [{"build": "recompdev-tequila", "name": "tequila", "yes": 4, "n": 4}]},
+            {"id": "m2", "name": "HD Radar", "repo": "HexAbyss/hd-radar", "category": "ui",
+             "gh": {"description": "Second mod description text in the right column.", "stars": 9, "licence": "GPL-3.0"},
+             "works": [{"build": "recompdev-tequila", "name": "tequila", "yes": 3, "n": 3}]}
+        ]}"#,
+        r#"{"updated": "2026-12-17T09:17:29Z", "exe": {"status": "released", "releasedAt": "2026-11-23T14:36:00Z"},
+            "news": [], "nukedBuilds": [], "dmca": [], "efforts": []}"#,
+        r#"{"updated": "2026-12-17T10:00:00Z", "builds": {
+            "pengvin": {"name": "PengVIn", "status": "testing", "testers": 1477, "lab": {"score": 98.3, "reached": "playable", "playable": true}},
+            "recompdev-tequila": {"name": "Tequila", "status": "testing", "testers": 310, "lab": {"score": 94.1, "reached": "playable", "playable": true}}
+        }}"#,
+        util::now_epoch(),
+    )
+    .unwrap();
+
+    let ctx = egui::Context::default();
+    crate::apply_style(&ctx);
+    let mut state = ui::UiState::new(&ctx);
+    state.portwatch = Some(snapshot);
+    state.system_profile = Some(crate::sysinfo::SystemProfile {
+        os: "linux".to_string(),
+        gpu_vendor: crate::sysinfo::GpuVendor::Amd,
+        gpu_name: "AMD Radeon RX 9070/9070 XT/9070 GRE".to_string(),
+        ram_gb: Some(32),
+        cpu_name: Some("AMD Ryzen 7 7800X3D".to_string()),
+    });
+    state.meta = Some(ui::BuildMeta {
+        version: "v0.8.2".to_string(),
+        path: "/tmp/tequila".to_string(),
+        run_missing: false,
+        supports_install: true,
+        has_update: true,
+        native: false,
+    });
+
+    for (w, h) in [(1120.0, 840.0), (940.0, 860.0), (780.0, 620.0)] {
+        for (page, tab) in [
+            (ui::Page::Tracker, ui::Tab::Play),
+            (ui::Page::Build, ui::Tab::Play),
+            (ui::Page::Build, ui::Tab::Options),
+            (ui::Page::Build, ui::Tab::Mods),
+            (ui::Page::Build, ui::Tab::Saves),
+            (ui::Page::Settings, ui::Tab::Play),
+        ] {
+            state.page = page;
+            state.tab = tab;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| ui::draw(ctx, &mut core, &mut state));
+            for clipped in &out.shapes {
+                let visible = clipped
+                    .shape
+                    .visual_bounding_rect()
+                    .intersect(clipped.clip_rect);
+                if visible.is_positive() {
+                    assert!(
+                        visible.right() <= w + 2.0,
+                        "overflow right on {page:?}/{tab:?} at {w}x{h}: visible={visible:?}"
+                    );
+                }
+                if let egui::epaint::Shape::Text(text_shape) = &clipped.shape {
+                    let rows = &text_shape.galley.rows;
+                    let text = text_shape.galley.job.text.as_str();
+                    assert!(
+                        rows.len() <= 4,
+                        "crushed vertical text ({} rows: {text:?}) on {page:?}/{tab:?} at {w}x{h}",
+                        rows.len()
+                    );
+                    if text.len() <= 12 && !text.contains('\n') && text.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '%') {
+                        assert_eq!(
+                            rows.len(),
+                            1,
+                            "crushed numeric text ({} rows: {text:?}) on {page:?}/{tab:?} at {w}x{h}",
+                            rows.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -503,7 +503,7 @@ pub fn recommend_build_with_portwatch(
                 build_name: best.build.name.clone(),
                 reason,
                 runner_up,
-                source_label: "PORTWATCH LAB".to_string(),
+                source_label: "PortWatch Lab".to_string(),
                 fps_url: Some(url),
             });
         }
@@ -582,7 +582,7 @@ pub fn recommend_build_with_portwatch(
         build_name: primary.name.clone(),
         reason,
         runner_up,
-        source_label: "RECOMMENDED FOR THIS PC".to_string(),
+        source_label: "Recommended".to_string(),
         fps_url: if !primary.portwatch.trim().is_empty() {
             Some(crate::portwatch::fps_url(
                 primary.portwatch.trim(),

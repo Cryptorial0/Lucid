@@ -493,10 +493,11 @@ impl App {
         apply_style(&ctx);
         let (tx, rx) = mpsc::channel();
         let mut ui = UiState::new(&ctx);
+        let portwatch_dir = core.data_dir.join("portwatch");
+        ui.set_media_dir(portwatch_dir.join("media"));
         for warning in &core.warnings {
             ui.push_log(warning);
         }
-        let portwatch_dir = core.data_dir.join("portwatch");
         let mut app = Self {
             core,
             ui,
@@ -2546,6 +2547,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.maybe_refresh_portwatch();
+        self.ui.media.pump(ctx);
         ui::draw(ctx, &mut self.core, &mut self.ui);
         let actions = std::mem::take(&mut self.ui.actions);
         for action in actions {
@@ -2578,18 +2580,46 @@ impl eframe::App for App {
     }
 }
 
+fn read_first_font(paths: &[&str]) -> Option<Vec<u8>> {
+    paths.iter().find_map(|p| std::fs::read(p).ok())
+}
+
 fn install_fonts(ctx: &egui::Context) {
     #[cfg(windows)]
-    let (sans, mono, mono_bold) = (
-        std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").ok(),
-        std::fs::read(r"C:\Windows\Fonts\consola.ttf").ok(),
-        std::fs::read(r"C:\Windows\Fonts\consolab.ttf").ok(),
+    let (sans, semibold, bold, mono, mono_bold) = (
+        read_first_font(&[r"C:\Windows\Fonts\segoeui.ttf"]),
+        read_first_font(&[
+            r"C:\Windows\Fonts\seguisb.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+        ]),
+        read_first_font(&[r"C:\Windows\Fonts\segoeuib.ttf"]),
+        read_first_font(&[r"C:\Windows\Fonts\consola.ttf"]),
+        read_first_font(&[r"C:\Windows\Fonts\consolab.ttf"]),
     );
     #[cfg(not(windows))]
-    let (sans, mono, mono_bold) = (
-        std::fs::read("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf").ok(),
-        std::fs::read("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf").ok(),
-        std::fs::read("/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf").ok(),
+    let (sans, semibold, bold, mono, mono_bold) = (
+        read_first_font(&[
+            "/usr/share/fonts/TTF/FiraSans-Regular.ttf",
+            "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ]),
+        read_first_font(&[
+            "/usr/share/fonts/TTF/FiraSans-SemiBold.ttf",
+            "/usr/share/fonts/TTF/FiraSans-Medium.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        ]),
+        read_first_font(&[
+            "/usr/share/fonts/TTF/FiraSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        ]),
+        read_first_font(&[
+            "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        ]),
+        read_first_font(&[
+            "/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        ]),
     );
     if sans.is_none() && mono.is_none() {
         return;
@@ -2610,6 +2640,35 @@ fn install_fonts(ctx: &egui::Context) {
             .entry(egui::FontFamily::Name("ui-sans".into()))
             .or_default()
             .push("ui-sans".to_owned());
+    }
+    let prop_fallbacks: Vec<String> = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(bytes) = semibold {
+        fonts.font_data.insert(
+            "ui-semibold".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        let fam = fonts
+            .families
+            .entry(egui::FontFamily::Name("ui-semibold".into()))
+            .or_default();
+        fam.push("ui-semibold".to_owned());
+        fam.extend(prop_fallbacks.iter().cloned());
+    }
+    if let Some(bytes) = bold {
+        fonts.font_data.insert(
+            "ui-bold".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        let fam = fonts
+            .families
+            .entry(egui::FontFamily::Name("ui-bold".into()))
+            .or_default();
+        fam.push("ui-bold".to_owned());
+        fam.extend(prop_fallbacks);
     }
     if let Some(bytes) = mono {
         fonts.font_data.insert(
@@ -2641,33 +2700,35 @@ fn apply_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = ui::BG;
     visuals.window_fill = ui::SURFACE;
-    visuals.extreme_bg_color = Color32::from_rgb(16, 15, 18);
+    visuals.extreme_bg_color = ui::TERMINAL_BG;
     visuals.faint_bg_color = ui::SURFACE;
     visuals.override_text_color = Some(ui::TEXT);
     visuals.widgets.inactive.bg_fill = ui::RAISED;
     visuals.widgets.inactive.weak_bg_fill = ui::RAISED;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, ui::HAIRLINE);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(ui::RADIUS_CONTROL);
     visuals.widgets.hovered.bg_fill = ui::SURFACE_HOVER;
     visuals.widgets.hovered.weak_bg_fill = ui::SURFACE_HOVER;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ui::CARD_BORDER);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(52, 50, 58);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(ui::RADIUS_CONTROL);
+    visuals.widgets.active.bg_fill = ui::ACTIVE_BG;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ui::ACCENT);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ui::TEXT);
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(7);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(ui::RADIUS_CONTROL);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, ui::MUTED);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 107, 94, 70);
+    visuals.selection.bg_fill =
+        Color32::from_rgba_unmultiplied(ui::ACCENT.r(), ui::ACCENT.g(), ui::ACCENT.b(), 64);
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, ui::ACCENT);
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, ui::HAIRLINE);
-    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, ui::CARD_BORDER);
+    visuals.window_corner_radius = egui::CornerRadius::same(ui::RADIUS_CARD);
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(10.0, 6.0);
-        style.spacing.window_margin = egui::Margin::same(14);
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.window_margin = egui::Margin::same(16);
+        style.spacing.interact_size.y = 28.0;
         style.animation_time = 0.14;
         style.text_styles.insert(
             egui::TextStyle::Body,
@@ -3104,7 +3165,7 @@ fn main() {
 
     let core = Core::new();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([940.0, 860.0])
+        .with_inner_size([1120.0, 840.0])
         .with_min_inner_size([780.0, 620.0])
         .with_title(APP_NAME)
         .with_app_id("lucid");

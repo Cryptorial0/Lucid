@@ -153,6 +153,8 @@ pub struct GhMeta {
     pub licence: Option<String>,
     pub language: Option<String>,
     pub homepage: Option<String>,
+    pub avatar: Option<String>,
+    pub image: Option<String>,
     pub archived: bool,
     pub release: Option<Release>,
 }
@@ -363,16 +365,24 @@ pub struct Community {
 pub struct BuildStats {
     pub name: String,
     pub repo: Option<String>,
+    #[serde(rename = "iconUrl")]
+    pub icon_url: Option<String>,
     #[serde(rename = "effortId", deserialize_with = "null_as_default")]
     pub effort_id: String,
     pub status: String,
     pub testers: u64,
+    #[serde(rename = "fpsMedian")]
+    pub fps_median: Option<f64>,
+    #[serde(rename = "refFps")]
+    pub ref_fps: Option<f64>,
     #[serde(rename = "worksShare")]
     pub works_share: Option<f64>,
     #[serde(rename = "crashesPerHour")]
     pub crashes_per_hour: Option<f64>,
     #[serde(rename = "fpsRange")]
     pub fps_range: Option<Vec<f64>>,
+    #[serde(default)]
+    pub features: BTreeMap<String, f64>,
     pub gta: GtaProgress,
     pub lab: Option<LabProgress>,
     #[serde(rename = "byVendor")]
@@ -380,7 +390,25 @@ pub struct BuildStats {
     #[serde(rename = "byOs")]
     pub by_os: BTreeMap<String, VendorStats>,
     #[serde(default)]
+    pub gpus: Vec<String>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub modes: BTreeMap<String, ModeStats>,
+    #[serde(default)]
     pub buckets: BTreeMap<String, BucketStats>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModeStats {
+    pub testers: u64,
+    #[serde(rename = "crashesPerHour")]
+    pub crashes_per_hour: Option<f64>,
+    #[serde(rename = "byVendor")]
+    pub by_vendor: BTreeMap<String, VendorStats>,
+    #[serde(rename = "byOs")]
+    pub by_os: BTreeMap<String, VendorStats>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -407,10 +435,44 @@ impl BuildStats {
         repo_to_url(self.repo.as_deref())
     }
 
+    /// Tester count shown on PortWatch (defaults to RT-on mode when present).
+    pub fn display_testers(&self) -> u64 {
+        self.modes
+            .get("on")
+            .map(|m| m.testers)
+            .filter(|&n| n > 0)
+            .unwrap_or(self.testers)
+    }
+
     pub fn has_os(&self, os: &str) -> bool {
-        self.by_os
+        if !self.platforms.is_empty() {
+            return self.platforms.iter().any(|p| p.eq_ignore_ascii_case(os));
+        }
+        let by_os = self
+            .modes
+            .get("on")
+            .filter(|m| !m.by_os.is_empty())
+            .map(|m| &m.by_os)
+            .unwrap_or(&self.by_os);
+        by_os
             .iter()
             .any(|(key, stats)| key.eq_ignore_ascii_case(os) && stats.reports > 0)
+    }
+
+    pub fn has_vendor_declared(&self, vendor: &str) -> bool {
+        self.gpus.iter().any(|g| g.eq_ignore_ascii_case(vendor))
+    }
+
+    pub fn has_vendor_reports(&self, vendor: &str) -> bool {
+        let by_vendor = self
+            .modes
+            .get("on")
+            .filter(|m| !m.by_vendor.is_empty())
+            .map(|m| &m.by_vendor)
+            .unwrap_or(&self.by_vendor);
+        by_vendor
+            .iter()
+            .any(|(key, stats)| key.eq_ignore_ascii_case(vendor) && stats.reports > 0)
     }
 
     pub fn lab_score(&self) -> f64 {
@@ -418,7 +480,13 @@ impl BuildStats {
     }
 
     pub fn vendor_fps(&self, vendor: &str) -> Option<f64> {
-        self.by_vendor
+        let by_vendor = self
+            .modes
+            .get("on")
+            .filter(|m| !m.by_vendor.is_empty())
+            .map(|m| &m.by_vendor)
+            .unwrap_or(&self.by_vendor);
+        by_vendor
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(vendor))
             .and_then(|(_, stats)| stats.fps)
