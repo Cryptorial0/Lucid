@@ -13,6 +13,7 @@ mod drpc;
 mod model;
 mod portwatch;
 mod saves;
+mod servers;
 mod sysinfo;
 mod ui;
 mod updater;
@@ -59,6 +60,11 @@ pub enum Event {
     RestoreDone(Result<Option<PathBuf>, String>),
     DrpcActive(bool),
     PortwatchLoaded(Result<portwatch::LoadResult, String>),
+    ServersLoaded {
+        installed: bool,
+        /// `None` when the list on screen was still fresh.
+        list: Option<Result<Vec<servers::Server>, servers::ListError>>,
+    },
     ModPrepared(Result<portwatch::InstallPlan, String>),
     ModInstalled(Result<portwatch::InstalledMod, String>),
     ModUninstalled(Result<usize, String>),
@@ -619,6 +625,43 @@ impl App {
         self.refresh_portwatch(false);
     }
 
+    /// Runs when the Servers page is opened (a fresh list is kept) or refreshed.
+    fn load_servers(&mut self, force: bool) {
+        if self.ui.servers.loading {
+            return;
+        }
+        let fetch = force || !self.ui.servers.is_fresh();
+        self.ui.servers.loading = fetch;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::ServersLoaded {
+                installed: servers::installed(),
+                list: fetch.then(servers::fetch),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// AmericasM opens, connects and starts the game by itself.
+    fn join_server(&mut self, id: &str) {
+        let Some(link) = servers::join_link(id) else {
+            return;
+        };
+        if self.ui.running {
+            self.show_alert("Busy", "Stop the game before joining a server.");
+            return;
+        }
+        if !servers::installed() {
+            self.ui.servers.installed = Some(false);
+            return;
+        }
+        match util::open_path(Path::new(&link)) {
+            Ok(()) => self.ui.status = "Opening AmericasM...".to_string(),
+            Err(err) => self.show_alert("Cannot open AmericasM", err),
+        }
+    }
+
     fn start_install(&mut self, mod_id: String, name: String, repo: String) {
         if self.ui.running {
             self.show_alert("Busy", "Stop the game before installing mods.");
@@ -906,6 +949,13 @@ impl App {
                             self.ui.push_log(format!("[portwatch] {err}"));
                             self.ui.log_open = true;
                         }
+                    }
+                }
+                Event::ServersLoaded { installed, list } => {
+                    self.ui.servers.installed = Some(installed);
+                    if let Some(result) = list {
+                        self.ui.servers.loading = false;
+                        self.ui.servers.loaded(result);
                     }
                 }
                 Event::ModPrepared(result) => match result {
@@ -1301,6 +1351,12 @@ impl App {
                 }
             }
             Action::PortwatchRefresh => self.refresh_portwatch(true),
+            Action::OpenServers => {
+                self.ui.page = ui::Page::Servers;
+                self.load_servers(false);
+            }
+            Action::ServersRefresh => self.load_servers(true),
+            Action::JoinServer(id) => self.join_server(&id),
             Action::InstallMod { mod_id, name, repo } => self.start_install(mod_id, name, repo),
             Action::CancelInstall => self.cancel_install(),
             Action::ConfirmInstall { target } => self.confirm_install(target),

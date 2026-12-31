@@ -11,6 +11,7 @@ Save files live in a single shared directory across all builds, with automatic `
 - Shares one save directory across every build, migrating legacy save folders on first run and taking timestamped backups before launch with one-click restore.
 - Displays the live PortWatch VI compatibility board (overall progress, rankings, FPS, testers, and takedown/DMCA notices) on startup.
 - Downloads, previews, installs, and cleanly uninstalls community mods from PortWatch VI, tracking installed files per build.
+- Lists the public servers of [AmericasM](https://americasm.tech), a separate multiplayer program, and opens the one you join in your installed copy (Windows only). The list is requested only while you use the Servers page; Lucid does not include or download AmericasM.
 - Runs Discord Rich Presence over local IPC (Unix socket on Linux, named pipe on Windows) only while the game process is actively running.
 - Updates itself atomically from GitHub Releases across the standalone Linux binary, Linux AppImage, and Windows `.exe`.
 
@@ -59,6 +60,7 @@ Lucid/
     updater.rs                    GitHub/Gitea release checks, build downloads, self-updater
     portwatch.rs                  PortWatch VI data cache and mod installer
     saves.rs                      shared-save snapshots, pruning, restore, migration
+    servers.rs                    AmericasM server list and join links
     drpc.rs                       Discord Rich Presence IPC client
     util.rs                       file dialogs, atomic JSON writes, OS helpers
     tests.rs                      unit and headless UI test suite

@@ -4,6 +4,7 @@
 use crate::model::{self, Build, BuildOption, BuildValues};
 use crate::portwatch::{self, InstallPlan};
 use crate::saves::BackupEntry;
+use crate::servers::{self, ServersView};
 use crate::updater::{SelfUpdateInfo, UpdateInfo};
 use crate::util;
 use crate::Core;
@@ -290,6 +291,7 @@ pub enum Tab {
 pub enum Page {
     Tracker,
     Build,
+    Servers,
     Settings,
 }
 
@@ -397,6 +399,9 @@ pub enum Action {
     },
     OpenUrl(String),
     PortwatchRefresh,
+    OpenServers,
+    ServersRefresh,
+    JoinServer(String),
     InstallMod {
         mod_id: String,
         name: String,
@@ -471,6 +476,7 @@ pub struct UiState {
     pub install_plan: Option<InstallPlan>,
     pub install_target: String,
     pub installed: portwatch::InstalledFile,
+    pub servers: ServersView,
 }
 
 impl UiState {
@@ -534,6 +540,7 @@ impl UiState {
             install_plan: None,
             install_target: String::new(),
             installed: portwatch::InstalledFile::default(),
+            servers: ServersView::default(),
         }
     }
 
@@ -678,6 +685,28 @@ fn draw_deck_glyph(ui: &mut egui::Ui, rect: egui::Rect, color: Color32) {
     ];
     ui.painter()
         .add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn draw_servers_glyph(ui: &mut egui::Ui, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    let stroke = Stroke::new(1.4_f32, color);
+    for dy in [-3.9_f32, 3.9] {
+        let unit = egui::Rect::from_center_size(
+            egui::pos2(c.x, c.y + dy),
+            egui::vec2(15.0, 6.6),
+        );
+        ui.painter()
+            .rect_stroke(unit, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+        ui.painter()
+            .circle_filled(egui::pos2(unit.left() + 3.8, unit.center().y), 1.1, color);
+        ui.painter().line_segment(
+            [
+                egui::pos2(c.x + 0.5, unit.center().y),
+                egui::pos2(unit.right() - 3.2, unit.center().y),
+            ],
+            Stroke::new(1.2_f32, color),
+        );
+    }
 }
 
 fn draw_terminal_glyph(ui: &mut egui::Ui, rect: egui::Rect, color: Color32) {
@@ -1209,6 +1238,7 @@ pub fn draw(ctx: &egui::Context, core: &mut Core, state: &mut UiState) {
                     });
             }
             Page::Build => draw_build(ui, core, state),
+            Page::Servers => draw_servers_page(ui, state),
         });
 
     draw_alert(ctx, state);
@@ -1337,6 +1367,22 @@ fn draw_dock(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
             state.page = Page::Build;
         }
         ui.add_space(6.0);
+
+        // AmericasM's game client is for Windows only.
+        if cfg!(windows) {
+            if dock_button(
+                ui,
+                "dock-servers",
+                "Multiplayer Servers (AmericasM)",
+                state.page == Page::Servers,
+                true,
+                None,
+                draw_servers_glyph,
+            ) {
+                state.actions.push(Action::OpenServers);
+            }
+            ui.add_space(6.0);
+        }
 
         let op_busy = state.installing_build.is_some()
             || state.downloading_build.is_some()
@@ -2535,6 +2581,272 @@ fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
         state.tab = Tab::Play;
         state.actions.push(Action::SwitchBuild(build_id));
     }
+}
+
+fn draw_servers_page(ui: &mut egui::Ui, state: &mut UiState) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(text_bold(ui.ctx(), "Servers", 27.0).color(TEXT));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Public multiplayer servers of AmericasM.")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        text_semibold(ui.ctx(), "americasm.tech", 12.0).color(ACCENT),
+                    )
+                    .fill(with_alpha(ACCENT, 0.12))
+                    .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT, 0.38)))
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                    .min_size(egui::vec2(0.0, 30.0)),
+                )
+                .clicked()
+            {
+                state
+                    .actions
+                    .push(Action::OpenUrl(servers::SITE_URL.to_string()));
+            }
+            ui.add_space(10.0);
+            let label = if state.servers.loading {
+                "Refreshing..."
+            } else {
+                "Refresh"
+            };
+            if ui
+                .add_enabled(
+                    !state.servers.loading,
+                    egui::Button::new(text_semibold(ui.ctx(), label, 12.0).color(TEXT))
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                        .min_size(egui::vec2(84.0, 30.0)),
+                )
+                .clicked()
+            {
+                state.actions.push(Action::ServersRefresh);
+            }
+        });
+    });
+    ui.add_space(14.0);
+    egui::ScrollArea::vertical()
+        .id_salt("servers-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 12,
+                    top: 0,
+                    bottom: 8,
+                })
+                .show(ui, |ui| draw_servers(ui, state));
+        });
+}
+
+fn servers_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
+        .inner_margin(Margin::symmetric(18, 16))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn draw_servers(ui: &mut egui::Ui, state: &mut UiState) {
+    let installed = state.servers.installed;
+    let joinable = installed == Some(true) && !state.running;
+    if installed == Some(true) {
+        ui.label(
+            RichText::new(
+                "Join opens AmericasM, which starts the game and connects by itself. \
+                 It uses its own runner and settings, not the build selected in Lucid.",
+            )
+            .size(12.0)
+            .color(MUTED),
+        );
+    } else if installed == Some(false) {
+        servers_card(ui, |ui| {
+            ui.label(text_semibold(ui.ctx(), "AmericasM is not installed", 13.0).color(TEXT));
+            ui.label(
+                RichText::new(
+                    "Joining needs AmericasM, a separate program with its own runner and settings. \
+                     Install it from its website, then press Refresh.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            if ui
+                .add(
+                    egui::Button::new(
+                        text_semibold(ui.ctx(), "Get AmericasM", 12.0).color(ACCENT_INK),
+                    )
+                    .fill(ACCENT)
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                    .min_size(egui::vec2(0.0, 30.0)),
+                )
+                .clicked()
+            {
+                state
+                    .actions
+                    .push(Action::OpenUrl(servers::SITE_URL.to_string()));
+            }
+        });
+    }
+    ui.add_space(12.0);
+
+    if let Some(err) = state.servers.error {
+        ui.label(RichText::new(err.text()).size(12.5).color(AMBER));
+        ui.add_space(8.0);
+    }
+    let ServersView {
+        list: Some(list),
+        query,
+        ..
+    } = &mut state.servers
+    else {
+        if state.servers.loading {
+            ui.label(
+                RichText::new("Loading servers from americasm.tech...")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+        }
+        return;
+    };
+    let visible: Vec<&servers::Server> = list.iter().filter(|s| s.matches(query)).collect();
+
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [220.0, 30.0],
+            TextEdit::singleline(query).hint_text("Search servers"),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let players: u32 = list.iter().map(|s| s.players).sum();
+            ui.label(
+                RichText::new(format!(
+                    "{} of {} servers  ·  {players} playing",
+                    visible.len(),
+                    list.len()
+                ))
+                .size(11.5)
+                .color(MUTED),
+            );
+        });
+    });
+    ui.add_space(10.0);
+
+    if visible.is_empty() {
+        let text = if list.is_empty() {
+            "No public servers are online right now."
+        } else {
+            "No servers match the search."
+        };
+        servers_card(ui, |ui| {
+            ui.label(RichText::new(text).size(12.5).color(MUTED));
+        });
+        return;
+    }
+
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            for (idx, server) in visible.iter().enumerate() {
+                if idx > 0 {
+                    hairline(ui);
+                }
+                draw_server_row(ui, server, joinable, &mut state.actions);
+            }
+        });
+}
+
+fn draw_server_row(
+    ui: &mut egui::Ui,
+    server: &servers::Server,
+    joinable: bool,
+    actions: &mut Vec<Action>,
+) {
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            let gap = 14.0;
+            let right_w = 150.0;
+            let left_w = (ui.available_width() - gap - right_w).max(120.0);
+            two_columns(
+                ui,
+                actions,
+                left_w,
+                gap,
+                right_w,
+                |ui, _| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(text_bold(ui.ctx(), &server.name, 15.0).color(TEXT));
+                        if server.whitelisted {
+                            tinted_badge(ui, "Whitelist", AMBER);
+                        }
+                        if server.is_full() {
+                            tinted_badge(ui, "Full", DANGER);
+                        }
+                    });
+                    if !server.description.is_empty() {
+                        ui.label(RichText::new(&server.description).size(12.0).color(MUTED));
+                    }
+                    if !server.tags.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            for tag in &server.tags {
+                                badge(ui, tag, MUTED, RAISED, HAIRLINE);
+                            }
+                        });
+                    }
+                },
+                |ui, actions| {
+                    let size = egui::vec2(right_w, 28.0);
+                    let layout = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.allocate_ui_with_layout(size, layout, |ui| {
+                        let join = egui::Button::new(
+                            text_semibold(ui.ctx(), "Join", 11.5).color(TEXT),
+                        )
+                        .fill(RAISED)
+                        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                        .min_size(egui::vec2(54.0, 28.0));
+                        if ui
+                            .add_enabled(joinable, join)
+                            .on_disabled_hover_text(
+                                "Needs AmericasM installed and no game running",
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::JoinServer(server.id.clone()));
+                        }
+                        let places = if server.max_players > 0 {
+                            format!("{}/{}", server.players, server.max_players)
+                        } else {
+                            server.players.to_string()
+                        };
+                        let color = if server.players > 0 { SUCCESS } else { MUTED };
+                        ui.label(text_semibold(ui.ctx(), places, 12.5).color(color));
+                        let (icon, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
+                        draw_mini_people_glyph(ui.painter(), icon.center(), color);
+                    });
+                },
+            );
+        });
 }
 
 fn format_score(score: f64) -> String {

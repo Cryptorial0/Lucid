@@ -3924,6 +3924,8 @@ fn ui_two_column_views_never_overflow_or_crush_columns() {
     crate::apply_style(&ctx);
     let mut state = ui::UiState::new(&ctx);
     state.portwatch = Some(snapshot);
+    state.servers.installed = Some(false);
+    state.servers.loaded(Ok(vec![test_server("[EN] Long Named Roleplay Server | Voice + Text | Whitelist")]));
     state.system_profile = Some(crate::sysinfo::SystemProfile {
         os: "linux".to_string(),
         gpu_vendor: crate::sysinfo::GpuVendor::Amd,
@@ -3947,6 +3949,7 @@ fn ui_two_column_views_never_overflow_or_crush_columns() {
             (ui::Page::Build, ui::Tab::Options),
             (ui::Page::Build, ui::Tab::Mods),
             (ui::Page::Build, ui::Tab::Saves),
+            (ui::Page::Servers, ui::Tab::Play),
             (ui::Page::Settings, ui::Tab::Play),
         ] {
             state.page = page;
@@ -3990,4 +3993,117 @@ fn ui_two_column_views_never_overflow_or_crush_columns() {
             }
         }
     }
+}
+
+fn test_server(name: &str) -> crate::servers::Server {
+    crate::servers::Server {
+        id: format!("cta:{:032x}", 7),
+        name: name.to_string(),
+        description: "A description by the server's owner that is long enough to wrap inside its \
+                      column without pushing the Join button out of the row."
+            .to_string(),
+        tags: ["roleplay", "serious-rp", "english", "cross-play", "eu-north", "whitelisted"]
+            .map(str::to_string)
+            .to_vec(),
+        players: 64,
+        max_players: 64,
+        whitelisted: true,
+    }
+}
+
+/// Every text on screen with the middle of its place.
+fn painted_texts(out: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+    out.shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) => Some((
+                text.galley.job.text.clone(),
+                text.visual_bounding_rect().center(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn servers_page_shows_each_state_and_joins_only_when_it_can() {
+    use crate::servers::ListError;
+    let temp = temp("ui-servers");
+    let mut core = Core::open(
+        temp.path.join("config"),
+        temp.path.join("data"),
+        Vec::new(),
+        false,
+    );
+    let ctx = egui::Context::default();
+    crate::apply_style(&ctx);
+    let mut state = ui::UiState::new(&ctx);
+    state.page = ui::Page::Servers;
+    let mut frame = |state: &mut ui::UiState, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1120.0, 840.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        painted_texts(&ctx.run(input, |ctx| ui::draw(ctx, &mut core, state)))
+    };
+    let shows = |texts: &[(String, egui::Pos2)], wanted: &str| {
+        texts.iter().any(|(text, _)| text.contains(wanted))
+    };
+
+    state.servers.loading = true;
+    let texts = frame(&mut state, vec![]);
+    assert!(shows(&texts, "Loading servers"));
+    assert!(!shows(&texts, "AmericasM is not installed"));
+
+    state.servers.loading = false;
+    state.servers.installed = Some(false);
+    for err in [ListError::Offline, ListError::BadAnswer] {
+        state.servers.loaded(Err(err));
+        let texts = frame(&mut state, vec![]);
+        assert!(shows(&texts, err.text()));
+        assert!(shows(&texts, "AmericasM is not installed"));
+    }
+
+    state.servers.loaded(Ok(Vec::new()));
+    assert!(shows(&frame(&mut state, vec![]), "No public servers are online"));
+
+    let server = test_server("Leonida");
+    state.servers.loaded(Ok(vec![server.clone()]));
+    state.servers.query = "nowhere".to_string();
+    assert!(shows(&frame(&mut state, vec![]), "No servers match the search."));
+    state.servers.query = "leonida".to_string();
+    let texts = frame(&mut state, vec![]);
+    for wanted in ["Leonida", "64/64", "Full", "Whitelist", "roleplay"] {
+        assert!(shows(&texts, wanted), "{wanted}");
+    }
+
+    let mut click_join = |state: &mut ui::UiState| {
+        frame(state, vec![]);
+        let texts = frame(state, vec![]);
+        let pos = texts.iter().find(|(text, _)| text == "Join").unwrap().1;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(state, vec![egui::Event::PointerMoved(pos)]);
+        frame(state, vec![button(true)]);
+        frame(state, vec![button(false)]);
+        std::mem::take(&mut state.actions)
+    };
+    assert!(click_join(&mut state).is_empty(), "AmericasM is missing");
+    state.servers.installed = Some(true);
+    state.running = true;
+    assert!(click_join(&mut state).is_empty(), "the game is running");
+    state.running = false;
+    let actions = click_join(&mut state);
+    assert!(
+        matches!(actions.as_slice(), [ui::Action::JoinServer(id)] if *id == server.id),
+        "{actions:?}"
+    );
 }
