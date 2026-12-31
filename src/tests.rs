@@ -134,6 +134,7 @@ fn registry_merges_overlay_and_adds_builds() {
             "larp-amd",
             "larp-more-better",
             "larp-sandwich-native",
+            "vodka-continued",
             "tequila",
             "vodka-rdna",
             "extra",
@@ -169,7 +170,7 @@ fn registry_merges_overlay_and_adds_builds() {
 fn default_registry_is_valid() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     assert!(registry.warnings.is_empty(), "{:?}", registry.warnings);
-    assert_eq!(registry.builds.len(), 11);
+    assert_eq!(registry.builds.len(), 12);
     for build in &registry.builds {
         assert!(!build.path.is_empty());
         assert!(!build.linux_dir.is_empty());
@@ -707,6 +708,10 @@ fn update_comparison() {
     assert!(updater::should_update("0.8.1", "v0.8.2"));
     assert!(updater::should_update("v1", "v2"));
     assert!(!updater::should_update("v1", ""));
+    assert!(!updater::should_update("1.1.5", "vodka-continued-1.1.5"));
+    assert!(updater::should_update("1.1.4", "vodka-continued-1.1.5"));
+    assert!(!updater::should_update("1.1.6", "vodka-continued-1.1.5"));
+    assert!(!updater::should_update("2026.12.23.01", "v2026.12.23.01"));
 }
 
 #[test]
@@ -846,7 +851,23 @@ fn gitea_release_payload_selects_matching_asset() {
 fn default_registry_has_live_release_sources() {
     let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
     let find = |id: &str| registry.builds.iter().find(|build| build.id == id).unwrap();
+    let vc = find("vodka-continued");
+    assert!(vc.download_available());
+    assert_eq!(vc.download.repo, "https://git.gtahub.st/ClemEsBot1/vodka-continued");
+    assert_eq!(vc.download.asset_glob, "vodka-continued-linux-x86_64.tar.gz");
+    assert_eq!(vc.download.win_asset_glob, "vodka-continued-win64.zip");
+    assert_eq!(vc.update.repo, "https://git.gtahub.st/ClemEsBot1/vodka-continued");
+    assert_eq!(vc.update.asset_glob, "vodka-continued-linux-x86_64.tar.gz");
+    assert_eq!(vc.update.win_asset_glob, "vodka-continued-win64.zip");
+    assert_eq!(vc.exe_hint, "vodka-continued.exe");
+    assert_eq!(vc.win_launcher_exe, "vodka-continued-launcher.exe");
+    assert_eq!(vc.portwatch, "vodka-continued");
+    assert_eq!(vc.runner_env.as_deref(), Some("VODKA_RUNNER"));
+    assert!(!vc.hide_when_uninstalled);
+    assert!(vc.supported_on_os("linux"));
+    assert!(vc.supported_on_os("windows"));
     let tequila = find("tequila");
+    assert!(tequila.hide_when_uninstalled);
     assert!(tequila.download_available());
     assert_eq!(tequila.download.repo, "recompdev/tequila");
     assert_eq!(tequila.download.asset_glob, "tequila-win64.zip");
@@ -981,6 +1002,7 @@ fn platform_support_filters_linux_and_windows_builds() {
         [
             "larp",
             "larp-amd",
+            "vodka-continued",
             "tequila",
             "vodka-rdna",
             "kovak",
@@ -1002,6 +1024,7 @@ fn platform_support_filters_linux_and_windows_builds() {
             "larp-amd",
             "larp-more-better",
             "larp-sandwich-native",
+            "vodka-continued",
             "tequila",
             "vodka-rdna",
             "kovak",
@@ -1511,7 +1534,7 @@ fn core_loads_registry_and_shared_saves() {
         vec![legacy],
         false,
     );
-    assert_eq!(core.builds.len(), 11);
+    assert_eq!(core.builds.len(), 12);
     assert_eq!(core.settings.current_build, "larp");
     assert!(core
         .saves_dir()
@@ -2250,10 +2273,15 @@ fn suggest_launcher_issue_url_and_detect_template() {
     fs::write(tequila.join("tequila.exe"), b"MZ").unwrap();
     assert_eq!(crate::detect_template(&tequila), "tequila");
 
+    let vc = temp.path.join("VodkaContinued");
+    fs::create_dir_all(&vc).unwrap();
+    fs::write(vc.join("vodka-continued.exe"), b"MZ").unwrap();
+    assert_eq!(crate::detect_template(&vc), "vodka-continued");
+
     let legacy_vodka = temp.path.join("Vodka");
     fs::create_dir_all(&legacy_vodka).unwrap();
     fs::write(legacy_vodka.join("vodka.exe"), b"MZ").unwrap();
-    assert_eq!(crate::detect_template(&legacy_vodka), "tequila");
+    assert_eq!(crate::detect_template(&legacy_vodka), "vodka-continued");
 
     let lsn = temp.path.join("LarpSandwichNative");
     fs::create_dir_all(lsn.join("bin")).unwrap();
@@ -3413,6 +3441,238 @@ fn unshared_cleanup_skips_shared_paths_and_deletes_only_build_owned_extras() {
     assert!(saves_dir.join("slot0.sav").is_file());
     #[cfg(unix)]
     assert!(saves_dir.join("7952987A").join("saves").join("save.dat").is_file());
+
+    // Known Linux config folders are deleted only when unshared with other builds.
+    let larp_cfg = home.join(".config").join("larp");
+    let pengvin_cfg = home.join(".config").join("PengVIn");
+    fs::create_dir_all(&larp_cfg).unwrap();
+    fs::create_dir_all(&pengvin_cfg).unwrap();
+    fs::write(larp_cfg.join("linux.env"), b"LARP=1").unwrap();
+    fs::write(pengvin_cfg.join("config.toml"), b"").unwrap();
+
+    let mut larp = model::Build::default();
+    larp.id = "larp".to_string();
+    let mut larp_amd = model::Build::default();
+    larp_amd.id = "larp-amd".to_string();
+    let mut pengvin = model::Build::default();
+    pengvin.id = "pengvin".to_string();
+
+    let shared_cfg_extras = model::unshared_cleanup_paths(
+        &larp,
+        &[larp.clone(), larp_amd.clone(), pengvin.clone()],
+        &|_| model::BuildValues::default(),
+        &saves_dir,
+        &data_dir,
+        &home,
+        "",
+        false,
+    );
+    assert!(!shared_cfg_extras.contains(&larp_cfg), "{shared_cfg_extras:?}");
+
+    let solo_cfg_extras = model::unshared_cleanup_paths(
+        &larp,
+        &[larp.clone(), pengvin.clone()],
+        &|_| model::BuildValues::default(),
+        &saves_dir,
+        &data_dir,
+        &home,
+        "",
+        false,
+    );
+    assert!(solo_cfg_extras.contains(&larp_cfg), "{solo_cfg_extras:?}");
+    assert!(!solo_cfg_extras.contains(&pengvin_cfg), "{solo_cfg_extras:?}");
+
+    let pengvin_extras = model::unshared_cleanup_paths(
+        &pengvin,
+        &[pengvin.clone()],
+        &|_| model::BuildValues::default(),
+        &saves_dir,
+        &data_dir,
+        &home,
+        "",
+        false,
+    );
+    assert!(pengvin_extras.contains(&pengvin_cfg), "{pengvin_extras:?}");
+}
+
+#[test]
+fn vodka_continued_and_hidden_tequila_visibility_rules() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let tequila = registry.builds.iter().find(|b| b.id == "tequila").unwrap();
+    let vc = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "vodka-continued")
+        .unwrap();
+    assert!(tequila.hide_when_uninstalled);
+    assert!(!vc.hide_when_uninstalled);
+
+    let temp = temp("tequila-hide-unless-installed");
+    let uninstalled = model::BuildValues {
+        path: temp.path.join("missing").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    assert!(!tequila.visible_on_current_os(&uninstalled));
+    assert!(vc.visible_on_current_os(&uninstalled));
+
+    let installed_dir = temp.path.join("Tequila");
+    fs::create_dir_all(installed_dir.join("linux")).unwrap();
+    fs::write(installed_dir.join("tequila.exe"), b"MZ").unwrap();
+    fs::write(installed_dir.join("linux").join("run.sh"), b"#!/bin/sh\n").unwrap();
+    let installed = model::BuildValues {
+        path: installed_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    assert!(tequila.visible_on_current_os(&installed));
+
+    // Version regex matches vodka-continued's CHANGELOG.md format.
+    let vc_dir = temp.path.join("VodkaContinued");
+    fs::create_dir_all(&vc_dir).unwrap();
+    fs::write(
+        vc_dir.join("CHANGELOG.md"),
+        "# Changelog\n\n## 1.1.5 - Fixes for crashes and growing memory use\n",
+    )
+    .unwrap();
+    let vc_vals = model::BuildValues {
+        path: vc_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    assert_eq!(model::build_version(vc, &vc_vals), "1.1.5");
+
+    // Shared ~/.config/vodka stays protected when vodka-rdna is also registered.
+    let home = temp.path.join("home");
+    let data_dir = temp.path.join("data");
+    let saves_dir = data_dir.join("saves");
+    let vodka_cfg = home.join(".config").join("vodka");
+    fs::create_dir_all(&vodka_cfg).unwrap();
+    fs::create_dir_all(&saves_dir).unwrap();
+    fs::write(vodka_cfg.join("launcher-config.json"), b"{}").unwrap();
+    let vodka_rdna = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "vodka-rdna")
+        .unwrap();
+    let shared_extras = model::unshared_cleanup_paths(
+        vc,
+        &[vc.clone(), vodka_rdna.clone()],
+        &|_| model::BuildValues::default(),
+        &saves_dir,
+        &data_dir,
+        &home,
+        "",
+        false,
+    );
+    assert!(!shared_extras.contains(&vodka_cfg), "{shared_extras:?}");
+    let solo_extras = model::unshared_cleanup_paths(
+        vc,
+        &[vc.clone()],
+        &|_| model::BuildValues::default(),
+        &saves_dir,
+        &data_dir,
+        &home,
+        "",
+        false,
+    );
+    assert!(solo_extras.contains(&vodka_cfg), "{solo_extras:?}");
+}
+
+#[test]
+#[ignore = "live download and install verification for Vodka Continued on git.gtahub.st"]
+fn live_verify_vodka_continued() {
+    let registry = model::load_registry(DEFAULT_REGISTRY, Path::new("/does/not/exist"));
+    let vc = registry
+        .builds
+        .iter()
+        .find(|b| b.id == "vodka-continued")
+        .unwrap();
+    let temp = temp("live-vodka-continued");
+
+    let linux_dest = temp.path.join("VodkaContinued-Linux");
+    let linux_tag = updater::download_build_spec_with_exe_for_os(
+        &vc.download,
+        &vc.exe_hint,
+        &linux_dest,
+        false,
+    )
+    .expect("vodka-continued linux download failed");
+    assert!(!linux_tag.contains("beta"), "unexpected prerelease tag: {linux_tag}");
+    let linux_exe = linux_dest.join("vodka-continued.exe");
+    assert!(linux_exe.is_file(), "vodka-continued.exe missing");
+    updater::verify_pe_executable(&linux_exe, "vodka-continued.exe").unwrap();
+    let linux_launcher = linux_dest.join("vodka-continued-launcher");
+    assert!(linux_launcher.is_file(), "vodka-continued-launcher missing");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&linux_launcher).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "vodka-continued-launcher not executable");
+    }
+    for rel in [
+        "linux/run.sh",
+        "linux/common.sh",
+        "linux/setup.sh",
+        "CHANGELOG.md",
+    ] {
+        assert!(linux_dest.join(rel).is_file(), "{rel} missing");
+    }
+    assert!(linux_dest.join("shader-replace").is_dir(), "shader-replace missing");
+    let lvals = model::BuildValues {
+        path: linux_dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let linux_ver = model::build_version(vc, &lvals);
+    assert!(!linux_ver.is_empty(), "linux version failed to parse");
+    assert!(
+        !updater::should_update(&linux_ver, &linux_tag),
+        "false update flagged: ver={linux_ver} tag={linux_tag}"
+    );
+    assert_eq!(crate::detect_template(&linux_dest), "vodka-continued");
+    assert_eq!(crate::detect_exe_hint(&linux_dest).as_deref(), Some("vodka-continued.exe"));
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("bash")
+            .args([
+                "-n",
+                &linux_dest.join("linux/run.sh").to_string_lossy(),
+                &linux_dest.join("linux/common.sh").to_string_lossy(),
+                &linux_dest.join("linux/setup.sh").to_string_lossy(),
+            ])
+            .status()
+            .expect("bash -n failed to spawn");
+        assert!(status.success(), "bash syntax check failed");
+    }
+    eprintln!("[vodka-continued linux] OK tag={linux_tag} parsed_version={linux_ver}");
+
+    let win_dest = temp.path.join("VodkaContinued-Win");
+    let win_tag = updater::download_build_spec_with_exe_for_os(
+        &vc.download,
+        &vc.exe_hint,
+        &win_dest,
+        true,
+    )
+    .expect("vodka-continued win download failed");
+    assert_eq!(win_tag, linux_tag);
+    let win_exe = win_dest.join("vodka-continued.exe");
+    assert!(win_exe.is_file(), "win vodka-continued.exe missing");
+    updater::verify_pe_executable(&win_exe, "vodka-continued.exe").unwrap();
+    for rel in [
+        "vodka-continued-launcher.exe",
+        "scripts/get-runtimes.ps1",
+        "native/vodka-native.exe",
+        "CHANGELOG.md",
+    ] {
+        assert!(win_dest.join(rel).is_file(), "win {rel} missing");
+    }
+    let wvals = model::BuildValues {
+        path: win_dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let win_ver = model::build_version(vc, &wvals);
+    assert_eq!(win_ver, linux_ver);
+    assert!(!updater::should_update(&win_ver, &win_tag));
+    assert_eq!(crate::detect_template(&win_dest), "vodka-continued");
+    assert_eq!(crate::detect_exe_hint(&win_dest).as_deref(), Some("vodka-continued.exe"));
+    eprintln!("[vodka-continued win] OK tag={win_tag} parsed_version={win_ver}");
 }
 
 #[test]

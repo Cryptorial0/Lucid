@@ -77,6 +77,26 @@ struct Release {
     assets: Vec<Asset>,
 }
 
+fn trailing_semver(text: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = trimmed
+        .rsplit(['-', '_'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_start_matches(['v', 'V']);
+    let mut parts = candidate.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
 pub fn should_update(current: &str, tag: &str) -> bool {
     let tag = tag.trim();
     if tag.is_empty() {
@@ -85,6 +105,9 @@ pub fn should_update(current: &str, tag: &str) -> bool {
     let current = current.trim();
     if current.is_empty() {
         return true;
+    }
+    if let (Some(a), Some(b)) = (trailing_semver(current), trailing_semver(tag)) {
+        return b > a;
     }
     let c = current.trim_start_matches(['v', 'V']);
     let t = tag.trim_start_matches(['v', 'V']);

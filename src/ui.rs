@@ -28,6 +28,7 @@ const NIGHT_BANNER_BYTES: &[u8] = include_bytes!("../assets/banners/build-night.
 const ICON_LARP: &[u8] = include_bytes!("../assets/icons/larp.png");
 const ICON_LARP_AMD: &[u8] = include_bytes!("../assets/icons/larp-amd.png");
 const ICON_LARP_SANDWICH: &[u8] = include_bytes!("../assets/icons/larp-sandwich-native.png");
+const ICON_VODKA_CONTINUED: &[u8] = include_bytes!("../assets/icons/vodka-continued.png");
 const ICON_TEQUILA: &[u8] = include_bytes!("../assets/icons/tequila.png");
 const ICON_VODKA_RDNA: &[u8] = include_bytes!("../assets/icons/vodka-rdna.png");
 const ICON_DARNER: &[u8] = include_bytes!("../assets/icons/darner.png");
@@ -568,6 +569,7 @@ fn load_default_build_icons(ctx: &egui::Context) -> BTreeMap<String, TextureHand
         ("larp", ICON_LARP),
         ("larp-amd", ICON_LARP_AMD),
         ("larp-sandwich-native", ICON_LARP_SANDWICH),
+        ("vodka-continued", ICON_VODKA_CONTINUED),
         ("tequila", ICON_TEQUILA),
         ("vodka-rdna", ICON_VODKA_RDNA),
         ("darner", ICON_DARNER),
@@ -1559,7 +1561,7 @@ fn draw_rail(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
         .builds
         .iter()
         .filter(|b| {
-            b.supported_on_current_os()
+            b.visible_on_current_os(&core.values(&b.id))
                 && !core
                     .settings
                     .hide_legacy_builds
@@ -2275,10 +2277,16 @@ fn draw_portwatch_strip(
 fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
     let os_filter_label = if cfg!(windows) { "Windows" } else { "Linux" };
     let night_banner_ref = state.night_banner.clone();
+    let visible_for_rec: Vec<Build> = core
+        .builds
+        .iter()
+        .filter(|b| b.visible_on_current_os(&core.values(&b.id)))
+        .cloned()
+        .collect();
     let rec_pair = state.system_profile.clone().and_then(|profile| {
         crate::sysinfo::recommend_build_with_portwatch(
             &profile,
-            &core.builds,
+            &visible_for_rec,
             state.portwatch.as_ref(),
         )
         .map(|rec| (profile, rec))
@@ -2383,7 +2391,11 @@ fn draw_tracker(ui: &mut egui::Ui, core: &Core, state: &mut UiState) {
 
     // Build lookup from PortWatch id -> Lucid build metadata so rows match declared OS & jump straight in.
     let mut pw_to_lucid: BTreeMap<String, (String, bool, bool)> = BTreeMap::new();
-    for b in core.builds.iter().filter(|b| b.supported_on_current_os()) {
+    for b in core
+        .builds
+        .iter()
+        .filter(|b| b.visible_on_current_os(&core.values(&b.id)))
+    {
         let pid = model::portwatch_id(b, &core.values(&b.id));
         if !pid.is_empty() {
             let only_linux = b.platforms.len() == 1 && b.platforms[0].eq_ignore_ascii_case("linux");
@@ -4429,7 +4441,7 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                     let current_name = core
                         .builds
                         .iter()
-                        .filter(|build| build.supported_on_current_os())
+                        .filter(|build| build.visible_on_current_os(&core.values(&build.id)))
                         .find(|build| build.id == default_build)
                         .map(|build| build.name.clone())
                         .unwrap_or_else(|| "Select a build".to_string());
@@ -4440,7 +4452,7 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                             for build in core
                                 .builds
                                 .iter()
-                                .filter(|build| build.supported_on_current_os())
+                                .filter(|build| build.visible_on_current_os(&core.values(&build.id)))
                             {
                                 ui.selectable_value(
                                     &mut default_build,
@@ -4538,7 +4550,7 @@ fn draw_settings(ui: &mut egui::Ui, core: &mut Core, state: &mut UiState) {
                 for build in core
                     .builds
                     .iter()
-                    .filter(|build| build.supported_on_current_os())
+                    .filter(|build| build.visible_on_current_os(&core.values(&build.id)))
                 {
                     let mut visible = !hidden.iter().any(|id| id == &build.id);
                     filter_pill(ui, &build.name, &mut visible);

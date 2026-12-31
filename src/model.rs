@@ -194,6 +194,8 @@ pub struct Build {
     pub portwatch: String,
     /// Supported operating systems (`"linux"`, `"windows"`). Empty means all.
     pub platforms: Vec<String>,
+    /// Hide from library, recommendations, and pickers unless already installed.
+    pub hide_when_uninstalled: bool,
     pub env: BTreeMap<String, String>,
     pub options: Vec<BuildOption>,
     pub runner_env: Option<String>,
@@ -240,6 +242,7 @@ impl Default for Build {
             prefix_default: String::new(),
             portwatch: String::new(),
             platforms: Vec::new(),
+            hide_when_uninstalled: false,
             env: BTreeMap::new(),
             options: Vec::new(),
             runner_env: None,
@@ -291,6 +294,13 @@ impl Build {
     /// True when the build runs on the current operating system.
     pub fn supported_on_current_os(&self) -> bool {
         self.supported_on_os(std::env::consts::OS)
+    }
+
+    /// True when the build runs on the current OS and is not retired/hidden
+    /// while uninstalled.
+    pub fn visible_on_current_os(&self, values: &BuildValues) -> bool {
+        self.supported_on_current_os()
+            && (!self.hide_when_uninstalled || !build_missing(self, values))
     }
 
     /// Platform-appropriate runtime setup command (`setup_command` on Unix,
@@ -918,9 +928,26 @@ pub fn delete_build_files(
     Ok(removed)
 }
 
-/// Collect existing caches, prefixes, isolated data directories, and logs that
-/// belong exclusively to `build` (never referenced by any other build, and
-/// never overlapping `home`, `saves_dir`, or `game_path`).
+fn config_root_for_home(home: &Path) -> PathBuf {
+    if home == home_dir() {
+        config_home()
+    } else {
+        home.join(".config")
+    }
+}
+
+fn linux_build_config_dir(build_id: &str, config_root: &Path) -> Option<PathBuf> {
+    match build_id {
+        "larp" | "larp-amd" => Some(config_root.join("larp")),
+        "vodka" | "vodka-continued" | "vodka-rdna" => Some(config_root.join("vodka")),
+        "pengvin" => Some(config_root.join("PengVIn")),
+        _ => None,
+    }
+}
+
+/// Collect existing caches, prefixes, isolated data directories, known Linux
+/// config folders, and logs that belong exclusively to `build` (never referenced
+/// by any other build, and never overlapping `home`, `saves_dir`, or `game_path`).
 #[allow(clippy::too_many_arguments)]
 pub fn unshared_cleanup_paths(
     build: &Build,
@@ -933,6 +960,7 @@ pub fn unshared_cleanup_paths(
     on_windows: bool,
 ) -> Vec<PathBuf> {
     use std::collections::BTreeSet;
+    let config_root = config_root_for_home(home);
     let mut shared = BTreeSet::new();
     for other in builds {
         if other.id == build.id {
@@ -946,6 +974,11 @@ pub fn unshared_cleanup_paths(
         };
         if !on_windows && !oprefix.is_empty() {
             shared.insert(normalize_for_compare(&expand(oprefix)));
+        }
+        if !on_windows {
+            if let Some(cfg_dir) = linux_build_config_dir(&other.id, &config_root) {
+                shared.insert(normalize_for_compare(&cfg_dir));
+            }
         }
         for cache in other.update.effective_clear_cache_for_os(on_windows) {
             shared.insert(normalize_for_compare(&expand(cache)));
@@ -988,6 +1021,9 @@ pub fn unshared_cleanup_paths(
         };
         if !prefix.is_empty() {
             candidates.push(expand(prefix));
+        }
+        if let Some(cfg_dir) = linux_build_config_dir(&build.id, &config_root) {
+            candidates.push(cfg_dir);
         }
     }
 

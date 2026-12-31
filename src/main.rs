@@ -218,13 +218,14 @@ impl Core {
         };
         if core.settings.current_build.is_empty()
             || !core.builds.iter().any(|build| {
-                build.id == core.settings.current_build && build.supported_on_current_os()
+                build.id == core.settings.current_build
+                    && build.visible_on_current_os(&core.values(&build.id))
             })
         {
             core.settings.current_build = core
                 .builds
                 .iter()
-                .find(|build| build.supported_on_current_os())
+                .find(|build| build.visible_on_current_os(&core.values(&build.id)))
                 .or_else(|| core.builds.first())
                 .map(|build| build.id.clone())
                 .unwrap_or_default();
@@ -290,13 +291,14 @@ impl Core {
 
     pub fn active_build(&self) -> Option<&Build> {
         if let Some(build) = self.builds.iter().find(|build| {
-            build.id == self.settings.current_build && build.supported_on_current_os()
+            build.id == self.settings.current_build
+                && build.visible_on_current_os(&self.values(&build.id))
         }) {
             return Some(build);
         }
         self.builds
             .iter()
-            .find(|build| build.supported_on_current_os())
+            .find(|build| build.visible_on_current_os(&self.values(&build.id)))
             .or_else(|| self.builds.first())
     }
 
@@ -363,15 +365,14 @@ impl Core {
         self.builds = registry.builds;
         if self.builds.is_empty() {
             self.settings.current_build.clear();
-        } else if !self
-            .builds
-            .iter()
-            .any(|build| build.id == self.settings.current_build && build.supported_on_current_os())
-        {
+        } else if !self.builds.iter().any(|build| {
+            build.id == self.settings.current_build
+                && build.visible_on_current_os(&self.values(&build.id))
+        }) {
             self.settings.current_build = self
                 .builds
                 .iter()
-                .find(|build| build.supported_on_current_os())
+                .find(|build| build.visible_on_current_os(&self.values(&build.id)))
                 .unwrap_or(&self.builds[0])
                 .id
                 .clone();
@@ -517,7 +518,7 @@ impl App {
             .core
             .builds
             .iter()
-            .filter(|build| build.supported_on_current_os())
+            .filter(|build| build.visible_on_current_os(&app.core.values(&build.id)))
             .map(|build| {
                 format!(
                     "{} {}",
@@ -2906,6 +2907,7 @@ fn detect_exe_hint(path: &Path) -> Option<String> {
         "bin/hustler.exe",
         "bin/larp.exe",
         "larp.exe",
+        "vodka-continued.exe",
         "tequila.exe",
         "vodka.exe",
         "kovak.exe",
@@ -2986,11 +2988,14 @@ fn detect_template(path: &Path) -> String {
     if names.iter().any(|name| name.contains("tequila")) {
         return "tequila".to_string();
     }
+    if names.iter().any(|name| name.contains("vodka-continued")) {
+        return "vodka-continued".to_string();
+    }
     if names.iter().any(|name| name.contains("vodka")) {
         if path_lower.contains("rdna") {
             return "vodka-rdna".to_string();
         }
-        return "tequila".to_string();
+        return "vodka-continued".to_string();
     }
     if names.iter().any(|name| name.contains("larp")) {
         if path_lower.contains("more-better") || path_lower.contains("larpmorebetter") {
