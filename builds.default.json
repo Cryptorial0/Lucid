@@ -287,13 +287,13 @@
         {"key": "LARP_FSR_PATH", "label": "FSR folder", "type": "env-dir", "default": ""}
       ],
       "download": {
-        "repo": "VGLALALA/vodka-rdna",
+        "repo": "https://git.gtahub.st/VGLALALA/vodka-rdna",
         "asset_glob": "vodka-rdna-win64.zip",
-        "base_repo": "skuza-oss/vodka",
+        "base_repo": "https://git.gtahub.st/github/skuza-oss--vodka",
         "base_asset_glob": "vodka-win64.zip"
       },
       "update": {
-        "repo": "VGLALALA/vodka-rdna",
+        "repo": "https://git.gtahub.st/VGLALALA/vodka-rdna",
         "asset_glob": "vodka-rdna-win64.zip",
         "preserve": ["d3dcompiler_47.dll", "shader-replace/*", "linux/*", "D3D12/*", "fsr/*", "xess/*"],
         "clear_cache": ["~/.cache/vodka"]

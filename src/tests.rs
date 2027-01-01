@@ -919,10 +919,19 @@ fn default_registry_has_live_release_sources() {
     assert!(!lsn.supported_on_os("linux"));
     let vodka_rdna = find("vodka-rdna");
     assert!(vodka_rdna.download_available());
-    assert_eq!(vodka_rdna.download.repo, "VGLALALA/vodka-rdna");
-    assert_eq!(vodka_rdna.download.base_repo, "skuza-oss/vodka");
+    assert_eq!(
+        vodka_rdna.download.repo,
+        "https://git.gtahub.st/VGLALALA/vodka-rdna"
+    );
+    assert_eq!(
+        vodka_rdna.download.base_repo,
+        "https://git.gtahub.st/github/skuza-oss--vodka"
+    );
     assert_eq!(vodka_rdna.download.base_asset_glob, "vodka-win64.zip");
-    assert_eq!(vodka_rdna.update.repo, "VGLALALA/vodka-rdna");
+    assert_eq!(
+        vodka_rdna.update.repo,
+        "https://git.gtahub.st/VGLALALA/vodka-rdna"
+    );
     assert_eq!(vodka_rdna.portwatch, "vodka-rdna");
     assert!(vodka_rdna.supported_on_os("linux"));
     assert!(vodka_rdna.supported_on_os("windows"));

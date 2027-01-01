@@ -28,6 +28,21 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Deserialize a string-to-f64 map while tolerating `null` map values (or `null` for the map).
+fn deserialize_f64_map_skip_nulls<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<BTreeMap<String, Option<f64>>>::deserialize(deserializer)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|val| (k, val)))
+        .collect())
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Snapshot {
@@ -381,7 +396,7 @@ pub struct BuildStats {
     pub crashes_per_hour: Option<f64>,
     #[serde(rename = "fpsRange")]
     pub fps_range: Option<Vec<f64>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_f64_map_skip_nulls")]
     pub features: BTreeMap<String, f64>,
     pub gta: GtaProgress,
     pub lab: Option<LabProgress>,
@@ -1758,6 +1773,7 @@ mod tests {
                     "status": "testing",
                     "testers": 625,
                     "fpsRange": [28.1, 29.5],
+                    "features": {"lighting": null, "water": 0.9},
                     "byVendor": {"AMD": {"reports": 95, "fps": 30.3}},
                     "byOs": {"Linux": {"reports": 18, "fps": 30.4}}
                 }
@@ -1780,6 +1796,8 @@ mod tests {
         assert_eq!(stats.vendor_fps("AMD"), Some(30.3));
         assert_eq!(stats.os_fps("Linux"), Some(30.4));
         assert_eq!(stats.fps_range.as_ref().unwrap()[0], 28.1);
+        assert_eq!(stats.features.len(), 1);
+        assert_eq!(stats.features.get("water"), Some(&0.9));
     }
 
     #[test]
